@@ -1,0 +1,109 @@
+"""計劃組後端 API 入口。APP_ROLE=web 只收 JWT；APP_ROLE=operator 只收 X-API-KEY。"""
+import asyncio
+import sys
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+from contextlib import asynccontextmanager
+
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from api_response import ApiError, fail
+from config import get_settings
+from health_checks import collect_deps
+from logsetting.log_utils import log_error
+from routers.admin import router as admin_router
+from routers.auth import router as auth_router
+from routers.demo import operator_router as demo_operator_router
+from routers.demo import router as demo_router
+from routers.menu import router as menu_router
+from routers.outage import router as outage_router
+from routers.power_units import router as power_units_router
+from routers.sections import router as sections_router
+
+settings = get_settings()
+_role = settings.app_role
+
+_WEB_ROUTERS = (
+    auth_router,
+    menu_router,
+    admin_router,
+    sections_router,
+    demo_router,
+    power_units_router,
+    outage_router,
+)
+_OPERATOR_ROUTERS = (demo_operator_router,)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    print(f"=== dso_plan API 啟動（APP_ROLE={_role} port={settings.listen_port}）===")
+    try:
+        yield
+    finally:
+        from database.manager import db_manager
+
+        await db_manager.adispose()
+        print(f"=== dso_plan API 關閉（APP_ROLE={_role}）===")
+
+
+app = FastAPI(
+    title="計劃組 Web API" if _role == "web" else "計劃組 Operator API",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+for _router in _WEB_ROUTERS if _role == "web" else _OPERATOR_ROUTERS:
+    app.include_router(_router)
+
+
+@app.exception_handler(ApiError)
+async def api_error_handler(_request: Request, exc: ApiError):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=fail(exc.message, exc.error_code, exc.data),
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_handler(_request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content=fail("請求格式錯誤", "VALIDATION_ERROR", exc.errors()),
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_handler(_request: Request, exc: Exception):
+    log_error(f"unhandled: {exc}")
+    return JSONResponse(status_code=500, content=fail("系統錯誤", "INTERNAL_ERROR"))
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "role": _role}
+
+
+@app.get("/health/deps")
+async def health_deps():
+    payload = collect_deps()
+    status = 200 if payload["ok"] else 503
+    return JSONResponse(status_code=status, content=payload)
+
+
+if __name__ == "__main__":
+    uvicorn.run("app:app", host="0.0.0.0", port=settings.listen_port, reload=False, loop="asyncio")

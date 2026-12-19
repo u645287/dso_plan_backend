@@ -1,0 +1,108 @@
+from typing import Annotated, Literal, Optional
+
+from pydantic import Field
+
+from schemas.base import StrictModel
+
+HexColor = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
+Uuid = Annotated[str, Field(pattern=r"^[0-9a-fA-F-]{36}$")]
+DateStr = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+
+
+class FuelBody(StrictModel):
+    fuel_code: str = Field(pattern=r"^[a-z][a-z0-9_]{1,31}$")
+    fuel_name: str = Field(min_length=1, max_length=64)
+    category: str = Field(min_length=1, max_length=32)
+    stack_order: int = 0
+    outage_exempt: bool = False
+    light_color: str = HexColor
+    dark_color: str = HexColor
+    light_opacity: int = Field(100, ge=1, le=100)
+    dark_opacity: int = Field(100, ge=1, le=100)
+    hatched: bool = False
+
+
+class PlantPeriod(StrictModel):
+    effective_from: DateStr
+    effective_to: Optional[DateStr] = None
+
+
+class PlantBody(StrictModel):
+    plant_code: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    plant_name: str = Field(min_length=1, max_length=64)
+    ownership: Literal["own", "ipp"] = "own"
+    sort_order: int = 0
+    periods: list[PlantPeriod] = []
+
+
+class UnitPeriod(StrictModel):
+    effective_from: DateStr
+    effective_to: Optional[DateStr] = None
+    status: Literal["test", "commercial"]
+    capacity_mw: float = Field(gt=0, le=100000)
+
+
+class UnitBody(StrictModel):
+    plant_id: Uuid
+    unit_code: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    unit_name: str = Field(min_length=1, max_length=64)
+    primary_fuel_id: Uuid
+    secondary_fuel_id: Optional[Uuid] = None
+    sort_order: int = 0
+    periods: list[UnitPeriod] = []
+
+
+class Block(StrictModel):
+    block_id: str = Field(min_length=1, max_length=64)
+    unit_id: Uuid
+    start: DateStr
+    end: DateStr
+    outage_mw: Optional[float] = Field(None, gt=0, le=100000)
+    note: str = Field("", max_length=200)
+
+
+class CreateRepoBody(StrictModel):
+    plan_year: int = Field(ge=2000, le=2100)
+
+
+class SaveWorkspaceBody(StrictModel):
+    base_commit_id: str
+    blocks: list[Block]
+    expected_version: Optional[str] = None
+
+
+class CheckoutBody(StrictModel):
+    branch: str
+
+
+class CommitBody(StrictModel):
+    message: str = Field(min_length=1, max_length=500)
+    expected_head: str
+    expected_version: Optional[str] = None
+
+
+class MergeBody(StrictModel):
+    source: str
+
+
+class ResolveBody(StrictModel):
+    choices: dict[str, Literal["ours", "theirs"]]
+
+
+class BranchBody(StrictModel):
+    name: str = Field(min_length=1, max_length=64)
+    commit_id: str
+
+
+class TagBody(StrictModel):
+    name: str = Field(min_length=1, max_length=64)
+    commit_id: str
+
+
+class ResetBody(StrictModel):
+    branch: str
+    commit_id: str
+
+
+class RevertBody(StrictModel):
+    commit_id: str
