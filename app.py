@@ -21,6 +21,7 @@ from routers.admin import router as admin_router
 from routers.auth import router as auth_router
 from routers.demo import operator_router as demo_operator_router
 from routers.demo import router as demo_router
+from routers.home import router as home_router
 from routers.menu import router as menu_router
 from routers.outage import router as outage_router
 from routers.power_units import router as power_units_router
@@ -31,6 +32,7 @@ _role = settings.app_role
 
 _WEB_ROUTERS = (
     auth_router,
+    home_router,
     menu_router,
     admin_router,
     sections_router,
