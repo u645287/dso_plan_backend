@@ -18,6 +18,7 @@ from config import get_settings
 from health_checks import collect_deps
 from logsetting.log_utils import log_error
 from routers.admin import router as admin_router
+from routers.assistant import router as assistant_router
 from routers.auth import router as auth_router
 from routers.demo import operator_router as demo_operator_router
 from routers.demo import router as demo_router
@@ -33,6 +34,7 @@ _role = settings.app_role
 _WEB_ROUTERS = (
     auth_router,
     home_router,
+    assistant_router,
     menu_router,
     admin_router,
     sections_router,

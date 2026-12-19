@@ -7,7 +7,12 @@ CATALOG = {
         "name": "示範心跳",
         "task_name": "tasks.task.demo_heartbeat_task",
         "default_cron": "* * * * *",
-    }
+    },
+    "assistant_purge": {
+        "name": "清除過期助理對話",
+        "task_name": "tasks.task.assistant_purge_task",
+        "default_cron": "30 3 * * *",
+    },
 }
 
 

@@ -69,6 +69,18 @@ class Settings(BaseSettings):
     LOGIN_LOCKOUT_MINUTES: int = 15
     CRON_JOBS_RELOAD_SEC: int = 30
 
+    OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
+    OLLAMA_MODEL: str = "qwen3:8b"
+    OLLAMA_NUM_CTX: int = 8192
+    OLLAMA_KEEP_ALIVE: str = "30m"
+    ASSISTANT_ENABLED: bool = True
+    ASSISTANT_MAX_TOOL_ROUNDS: int = 4
+    ASSISTANT_MAX_ROWS: int = 50
+    ASSISTANT_HISTORY_TURNS: int = 6
+    ASSISTANT_TIMEOUT_SEC: int = 120
+    ASSISTANT_CONCURRENCY: int = 1
+    ASSISTANT_RETENTION_DAYS: int = 180
+
     @field_validator("APP_ROLE", mode="before")
     @classmethod
     def _normalize_app_role(cls, v):

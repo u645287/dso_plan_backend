@@ -1,0 +1,263 @@
+"""首頁助理專用的唯讀查詢。這裡的函式一律只 SELECT，不得建立或修改任何資料。"""
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Optional
+
+from database.manager import db_manager
+from repository import outage_core as core
+from repository.periods import as_date, derive_status
+
+
+def _iso(value) -> Optional[str]:
+    if value is None:
+        return None
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
+async def _repo_id(year: int) -> Optional[str]:
+    rows = await db_manager.aquery("SELECT repo_id FROM outage_repo WHERE plan_year = :y", {"y": year})
+    return rows[0]["repo_id"] if rows else None
+
+
+async def aresolve_ref(year: int, ref: str) -> Optional[dict]:
+    """分支名、標籤名、完整 commit id 或至少 7 碼前綴 → commit（含方塊快照）。找不到回 None。"""
+    repo_id = await _repo_id(year)
+    if repo_id is None:
+        raise ValueError("REPO_NOT_FOUND")
+    ref = (ref or "main").strip()
+    rows = await db_manager.aquery(
+        """
+        SELECT c.commit_id, c.snapshot, c.message, c.author, c.created_at, f.ref_type, f.name AS ref_name
+        FROM outage_ref f JOIN outage_commit c ON c.commit_id = f.commit_id
+        WHERE f.repo_id = :r AND f.name = :n
+        ORDER BY (f.ref_type = 'branch') DESC
+        LIMIT 1
+        """,
+        {"r": repo_id, "n": ref},
+    )
+    if not rows:
+        prefix = ref.lower()
+        if len(prefix) < 7 or any(ch not in "0123456789abcdef-" for ch in prefix):
+            return None
+        rows = await db_manager.aquery(
+            """
+            SELECT commit_id, snapshot, message, author, created_at, NULL AS ref_type, NULL AS ref_name
+            FROM outage_commit
+            WHERE repo_id = :r AND commit_id::text LIKE :p
+            ORDER BY created_at DESC
+            LIMIT 2
+            """,
+            {"r": repo_id, "p": prefix + "%"},
+        )
+        if len(rows) != 1:
+            return None
+    row = rows[0]
+    return {
+        "commit_id": row["commit_id"],
+        "ref_type": row["ref_type"],
+        "ref_name": row["ref_name"],
+        "message": row["message"],
+        "author": row["author"],
+        "created_at": _iso(row["created_at"]),
+        "blocks": core.sorted_blocks((row["snapshot"] or {}).get("blocks") or []),
+    }
+
+
+async def aunit_catalog() -> dict[str, dict]:
+    """unit_id → 機組、電廠、燃料名稱與生效期間（供方塊與差異換成可讀名稱）。"""
+    units = await db_manager.aquery(
+        """
+        SELECT u.unit_id, u.unit_code, u.unit_name, p.plant_name, f.fuel_name
+        FROM unit u
+        JOIN plant p ON p.plant_id = u.plant_id
+        JOIN fuel f ON f.fuel_id = u.primary_fuel_id
+        """
+    )
+    periods = await db_manager.aquery(
+        "SELECT unit_id, effective_from, effective_to, status, capacity_mw FROM unit_period ORDER BY effective_from"
+    )
+    out = {u["unit_id"]: {**u, "periods": []} for u in units}
+    for p in periods:
+        if p["unit_id"] in out:
+            out[p["unit_id"]]["periods"].append({**p, "capacity_mw": float(p["capacity_mw"])})
+    return out
+
+
+def capacity_on(periods: list[dict], day: date) -> Optional[float]:
+    for p in periods:
+        end = as_date(p.get("effective_to"))
+        if as_date(p["effective_from"]) <= day and (end is None or day < end):
+            return float(p["capacity_mw"])
+    return None
+
+
+def unit_status_on(periods: list[dict], day: date) -> str:
+    return derive_status(periods, day)
+
+
+async def aaccount_names() -> dict[str, str]:
+    rows = await db_manager.aquery('SELECT account, user_name FROM "user"')
+    return {r["account"]: r["user_name"] for r in rows}
+
+
+async def acommit_list(year: int, limit: int) -> list[dict]:
+    repo_id = await _repo_id(year)
+    if repo_id is None:
+        raise ValueError("REPO_NOT_FOUND")
+    rows = await db_manager.aquery(
+        """
+        SELECT c.commit_id, c.message, c.author, u.user_name AS author_name, c.created_at,
+               jsonb_array_length(COALESCE(c.snapshot -> 'blocks', '[]'::jsonb)) AS block_count,
+               COALESCE(array_agg(f.name ORDER BY f.name) FILTER (WHERE f.name IS NOT NULL), '{}') AS refs
+        FROM outage_commit c
+        LEFT JOIN "user" u ON u.account = c.author
+        LEFT JOIN outage_ref f ON f.repo_id = c.repo_id AND f.commit_id = c.commit_id
+        WHERE c.repo_id = :r
+        GROUP BY c.commit_id, u.user_name
+        ORDER BY c.created_at DESC
+        LIMIT :n
+        """,
+        {"r": repo_id, "n": limit},
+    )
+    return [
+        {
+            "commit_id": r["commit_id"],
+            "short_id": r["commit_id"][:8],
+            "message": r["message"],
+            "author": r["author_name"] or r["author"],
+            "created_at": _iso(r["created_at"]),
+            "block_count": int(r["block_count"] or 0),
+            "refs": list(r["refs"] or []),
+        }
+        for r in rows
+    ]
+
+
+async def amy_workspace(year: int, user_id: str) -> Optional[dict]:
+    """讀取本人工作區；沒有就回 None（不會像排程頁那樣自動建立）。"""
+    repo_id = await _repo_id(year)
+    if repo_id is None:
+        raise ValueError("REPO_NOT_FOUND")
+    rows = await db_manager.aquery(
+        """
+        SELECT w.branch_name, w.base_commit_id, w.blocks, w.merge_head_id, w.conflicts, w.updated_at,
+               c.snapshot AS base_snapshot, c.message AS base_message,
+               (SELECT commit_id FROM outage_ref f
+                 WHERE f.repo_id = w.repo_id AND f.ref_type = 'branch' AND f.name = w.branch_name) AS head_commit_id
+        FROM outage_workspace w
+        JOIN outage_commit c ON c.commit_id = w.base_commit_id
+        WHERE w.repo_id = :r AND w.user_id = CAST(:u AS uuid)
+        """,
+        {"r": repo_id, "u": user_id},
+    )
+    if not rows:
+        return None
+    w = rows[0]
+    base_blocks = (w["base_snapshot"] or {}).get("blocks") or []
+    blocks = w["blocks"] or []
+    return {
+        "branch": w["branch_name"],
+        "detached": w["branch_name"] is None,
+        "base_message": w["base_message"],
+        "block_count": len(blocks),
+        "changes": core.diff_blocks(base_blocks, blocks),
+        "behind": w["head_commit_id"] is not None and w["head_commit_id"] != w["base_commit_id"],
+        "merging": w["merge_head_id"] is not None,
+        "conflict_count": len(w["conflicts"] or []),
+        "updated_at": _iso(w["updated_at"]),
+    }
+
+
+async def aworkspace_draft(year: int, user_id: str) -> dict:
+    """給變更預覽用的工作區原始內容；還沒開過工作區就以 main 最新版為準（不建立工作區）。"""
+    repo_id = await _repo_id(year)
+    if repo_id is None:
+        raise ValueError("REPO_NOT_FOUND")
+    rows = await db_manager.aquery(
+        """
+        SELECT branch_name, base_commit_id::text AS base_commit_id, blocks, merge_head_id, conflicts, updated_at
+        FROM outage_workspace
+        WHERE repo_id = :r AND user_id = CAST(:u AS uuid)
+        """,
+        {"r": repo_id, "u": user_id},
+    )
+    if rows:
+        w = rows[0]
+        return {
+            "opened": True,
+            "branch": w["branch_name"],
+            "base_commit_id": w["base_commit_id"],
+            "blocks": core.sorted_blocks(w["blocks"] or []),
+            "merging": w["merge_head_id"] is not None,
+            "conflict_count": len(w["conflicts"] or []),
+            "version": _iso(w["updated_at"]),
+        }
+    head = await db_manager.aquery(
+        """
+        SELECT c.commit_id::text AS commit_id, c.snapshot
+        FROM outage_ref f JOIN outage_commit c ON c.commit_id = f.commit_id
+        WHERE f.repo_id = :r AND f.ref_type = 'branch' AND f.name = 'main'
+        """,
+        {"r": repo_id},
+    )
+    snap = head[0] if head else {"commit_id": None, "snapshot": {}}
+    return {
+        "opened": False,
+        "branch": "main",
+        "base_commit_id": snap["commit_id"],
+        "blocks": core.sorted_blocks((snap["snapshot"] or {}).get("blocks") or []),
+        "merging": False,
+        "conflict_count": 0,
+        "version": None,
+    }
+
+
+async def arole_permissions(role_code: str) -> Optional[dict]:
+    rows = await db_manager.aquery(
+        """
+        SELECT r.role_code, r.role_name,
+               COALESCE(array_agg(p.permission_name ORDER BY p.permission_name)
+                        FILTER (WHERE p.permission_name IS NOT NULL), '{}') AS permissions,
+               COALESCE(array_agg(p.display_name ORDER BY p.permission_name)
+                        FILTER (WHERE p.permission_name IS NOT NULL), '{}') AS display_names
+        FROM role r
+        LEFT JOIN role_permission rp ON rp.role_id = r.role_id
+        LEFT JOIN permission p ON p.permission_id = rp.permission_id
+        WHERE r.role_code = :c OR r.role_name = :c
+        GROUP BY r.role_id
+        """,
+        {"c": role_code},
+    )
+    return rows[0] if rows else None
+
+
+async def aaudit_search(
+    since: datetime,
+    until: datetime,
+    action: Optional[str],
+    actor: Optional[str],
+    limit: int,
+) -> tuple[list[dict], int, dict[str, int]]:
+    params = {"since": since, "until": until, "action": action, "actor": actor, "n": limit}
+    where = """
+        created_at >= :since AND created_at < :until
+        AND (CAST(:action AS text) IS NULL OR action = :action)
+        AND (CAST(:actor AS text) IS NULL OR actor = :actor)
+    """
+    rows = await db_manager.aquery(
+        f"""
+        SELECT created_at, actor, action, target, ip
+        FROM audit_logs WHERE {where}
+        ORDER BY created_at DESC
+        LIMIT :n
+        """,
+        params,
+    )
+    actors = await db_manager.aquery(
+        f"SELECT actor, count(*) AS n FROM audit_logs WHERE {where} GROUP BY actor ORDER BY n DESC LIMIT 20",
+        params,
+    )
+    total = await db_manager.aquery(f"SELECT count(*) AS n FROM audit_logs WHERE {where}", params)
+    rows = [{**r, "created_at": _iso(r["created_at"])} for r in rows]
+    return rows, int(total[0]["n"]), {a["actor"]: int(a["n"]) for a in actors}

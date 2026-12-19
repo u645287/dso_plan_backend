@@ -36,4 +36,9 @@ MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep("015", "015_fuel_outage_exempt.py", "燃料加上不排大修旗標（風力、光電、儲能）"),
     MigrationStep("016", "016_unit_secondary_fuel.py", "機組燃料改為主燃料加次燃料，移除 unit_fuel"),
     MigrationStep("017", "017_power_menu_group.py", "電源課選單改為三層：大修排程（排程作業、版本管控）、電廠機組管理"),
+    MigrationStep("018", "018_audit_logs_hypertable.py", "audit_logs 改為 hypertable，7 天壓縮、保留 90 天"),
+    MigrationStep("019", "019_outage_reflog_hypertable.py", "outage_reflog 改為 hypertable，7 天壓縮、不自動刪除"),
+    MigrationStep("020", "020_assistant.py", "首頁助理對話與訊息表"),
+    MigrationStep("021", "021_assistant_permission.py", "assistant.use 權限與清除過期對話排程"),
+    MigrationStep("022", "022_assistant_proposal.py", "助理訊息加上變更預覽（proposals）"),
 )
