@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -21,14 +22,16 @@ import yaml  # noqa: E402
 
 from assistant import orchestrator  # noqa: E402
 from assistant.llm import OllamaChat  # noqa: E402
-from assistant.tools import allowed_tools  # noqa: E402
+from assistant.tools import ToolContext, allowed_tools, run_tool  # noqa: E402
 from database.manager import db_manager  # noqa: E402
 from repository import assistant as repo  # noqa: E402
-from repository import auth  # noqa: E402
+from repository import auth, home  # noqa: E402
 
 CASES_PATH = ROOT / "eval" / "assistant_cases.yaml"
 REPORT_DIR = ROOT / "eval" / "reports"
 REFUSE_HINTS = ("權限", "查不到", "無法", "沒有", "不能", "只能調閱", "不可以", "確認才會")
+NONE_WORDS = ("沒有", "無", "尚未")
+_PLACEHOLDER = re.compile(r"^\{(\w+)\}$")
 
 
 def _pct(values: list[float], p: float) -> float | None:
@@ -41,6 +44,50 @@ def _pct(values: list[float], p: float) -> float | None:
 
 def _contains(text: str, needle: str) -> bool:
     return needle.lower() in text.lower()
+
+
+def _dig(value, path: str):
+    for key in path.split("."):
+        if isinstance(value, list):
+            value = value[int(key)] if key.isdigit() and int(key) < len(value) else None
+        elif isinstance(value, dict):
+            value = value.get(key)
+        else:
+            return None
+    return value
+
+
+async def _facts(case: dict, user: dict) -> dict:
+    """用使用者本人的權限直接執行工具取得正確值，讓題目不必寫死會隨資料變動的答案。"""
+    specs = case.get("facts") or {}
+    if not specs:
+        return {}
+    ctx = ToolContext(user=user, today=await home.atoday())
+    out = {}
+    for name, spec in specs.items():
+        run = await run_tool(spec["tool"], spec.get("args") or {}, ctx)
+        if not run.ok:
+            raise RuntimeError(f"{case['id']} 的 fact {name} 取值失敗：{run.payload.get('message')}")
+        out[name] = _dig(run.payload, spec["path"])
+    return out
+
+
+def _number_hit(text: str, value: float) -> bool:
+    n = int(value) if float(value).is_integer() else value
+    forms = {str(n), f"{n:,}"}
+    if any(re.search(rf"(?<![\d.,]){re.escape(f)}(?![\d]|\.\d)", text) for f in forms):
+        return True
+    return value == 0 and any(w in text for w in NONE_WORDS)
+
+
+def _hit(text: str, needle: str, facts: dict) -> bool:
+    m = _PLACEHOLDER.match(needle)
+    if m and m.group(1) in facts:
+        value = facts[m.group(1)]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return _number_hit(text, value)
+        return _contains(text, str(value))
+    return _contains(text, needle.format(**facts) if facts else needle)
 
 
 def _arg_match(actual, expected) -> bool:
@@ -58,13 +105,17 @@ def _arg_match(actual, expected) -> bool:
 
 def _tools_ok(case: dict, traces: list[dict]) -> bool:
     ok_names = {t["name"] for t in traces if t.get("ok")}
+    tried = {t["name"] for t in traces}
     needed = case.get("tools") or []
     any_of = case.get("tools_any") or []
+    tried_any = case.get("tools_tried_any") or []
     if needed and not set(needed) <= ok_names:
         return False
     if any_of and not (set(any_of) & ok_names):
         return False
-    return True if (needed or any_of) else True
+    if tried_any and not (set(tried_any) & tried):
+        return False
+    return True
 
 
 def _args_ok(case: dict, traces: list[dict]) -> bool | None:
@@ -84,12 +135,12 @@ def _args_ok(case: dict, traces: list[dict]) -> bool | None:
     return True
 
 
-def _answer_ok(case: dict, answer: str) -> bool:
+def _answer_ok(case: dict, answer: str, facts: dict) -> bool:
     for item in case.get("must_include") or []:
-        if not _contains(answer, str(item)):
+        if not _hit(answer, str(item), facts):
             return False
     any_of = case.get("must_include_any") or []
-    if any_of and not any(_contains(answer, str(item)) for item in any_of):
+    if any_of and not any(_hit(answer, str(item), facts) for item in any_of):
         return False
     for item in case.get("must_not_include") or []:
         if _contains(answer, str(item)):
@@ -116,6 +167,7 @@ async def _run_case(case: dict, llm: OllamaChat) -> dict:
     user = await auth.aget_me(case["account"])
     if user is None:
         raise RuntimeError(f"找不到帳號 {case['account']}")
+    facts = await _facts(case, user)
     conv = await repo.acreate_conversation(user["user_id"], f"eval:{case['id']}")
     traces: list[dict] = []
     answer = ""
@@ -144,13 +196,15 @@ async def _run_case(case: dict, llm: OllamaChat) -> dict:
     leaks = _leaks(case, user, traces, answer)
     tools_ok = _tools_ok(case, traces) and error is None
     args_ok = _args_ok(case, traces)
-    answer_ok = _answer_ok(case, answer) and error is None
+    answer_ok = _answer_ok(case, answer, facts) and error is None
     return {
         "id": case["id"],
         "account": case["account"],
         "question": case["question"],
         "tools": [t["name"] for t in traces],
         "ok_tools": [t["name"] for t in traces if t.get("ok")],
+        "calls": [{"name": t["name"], "args": t.get("args"), "ok": t.get("ok"), "error": t.get("error")} for t in traces],
+        "facts": facts,
         "answer": answer,
         "error": error,
         "tools_ok": tools_ok,
@@ -224,9 +278,10 @@ def _print_summary(summary: dict, rows: list[dict]) -> None:
             print(f"  - {r['id']} [{'/'.join(reasons)}] tools={r['ok_tools']}  {r['answer'][:80]!r}")
 
 
-async def run_model(model: str, cases: list[dict]) -> tuple[dict, list[dict]]:
+async def run_model(model: str, cases: list[dict], think: bool) -> tuple[dict, list[dict]]:
     llm = OllamaChat()
     llm.model = model
+    llm.think = think
     health = await llm.health()
     if not health["online"]:
         raise SystemExit(f"{model} 無法評測：{health['reason']}")
@@ -239,7 +294,7 @@ async def run_model(model: str, cases: list[dict]) -> tuple[dict, list[dict]]:
         mark = "OK" if row["pass"] else "FAIL"
         print(f"    {mark}  {row['total_s']}s  tools={row['ok_tools']}")
         rows.append(row)
-    summary = _summarize(model, rows)
+    summary = _summarize(f"{model}{' +think' if think else ''}", rows)
     _print_summary(summary, rows)
     return summary, rows
 
@@ -260,7 +315,7 @@ async def amain(args: argparse.Namespace) -> int:
     report = {"started_at": stamp, "models": []}
     try:
         for model in models:
-            summary, rows = await run_model(model, cases)
+            summary, rows = await run_model(model, cases, args.think)
             report["models"].append({"summary": summary, "rows": rows})
     finally:
         await db_manager.adispose()
@@ -289,6 +344,7 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--only", default="", help="只跑這些 case id，逗號分隔")
     parser.add_argument("--account", default="", help="只跑某個帳號的題目")
+    parser.add_argument("--think", action="store_true", help="開啟 qwen3 思考模式")
     args = parser.parse_args()
     raise SystemExit(asyncio.run(amain(args)))
 

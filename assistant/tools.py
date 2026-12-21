@@ -178,8 +178,15 @@ class HelpArgs(Args):
 
 async def _search_help(args: HelpArgs, ctx: ToolContext) -> ToolOutput:
     hits = help_docs.search(args.query, ctx.permissions)
+    data: dict = {"hits": [{"title": h["title"], "path": h["path"], "content": h["content"]} for h in hits]}
+    locked = help_docs.restricted(args.query, ctx.permissions, help_docs.best_score(args.query, hits))
+    if locked:
+        data["restricted"] = locked
+        data["restricted_note"] = "這些說明需要使用者沒有的權限；若問題問的是它們，請說明使用者沒有該權限，不可自行描述步驟或頁面。"
+    if not hits:
+        data["note"] = "說明裡沒有符合的項目，不可自行補充步驟或頁面名稱。"
     return ToolOutput(
-        {"hits": [{"title": h["title"], "path": h["path"], "content": h["content"]} for h in hits]},
+        data,
         link={"path": hits[0]["path"], "label": hits[0]["title"]} if hits and hits[0]["path"] else None,
     )
 
@@ -520,7 +527,7 @@ async def _my_workspace(args: YearArgs, ctx: ToolContext) -> ToolOutput:
 
 # ---------- 變更預覽（不寫入） ----------
 
-CONFIRM_NOTE = "這只是預覽，尚未修改任何資料；使用者在畫面按「確認」後才會生效。"
+CONFIRM_NOTE = "這只是預覽，尚未修改任何資料；使用者在畫面按「確認」後才會生效。回答時說「已產生預覽」，不可說已新增、已修改或已排好。"
 _UNITS_LINK = {"path": "/power/units", "label": "電廠機組管理"}
 _OWNERSHIP = {"own": "自有", "ipp": "民營"}
 _CLEAR = {"無", "none", "null", "清除", "移除", "-"}
@@ -1049,13 +1056,13 @@ async def _list_api_keys(_args: NoArgs, ctx: ToolContext) -> ToolOutput:
 
 
 TOOLS: tuple[Tool, ...] = (
-    Tool("get_today_overview", "今天總覽", "取得今天的系統總覽：大修排程年度與最近版本、機組商轉數與容量、帳號與 API KEY 數。問「今天」「現況」「總覽」時用。", None, NoArgs, _today_overview),
+    Tool("get_today_overview", "今天總覽", "取得今天的系統總覽：大修排程年度與最近版本、機組商轉數與容量、帳號與 API KEY 數。只在籠統問「今天」「現況」「總覽」時用；問具體項目（機組、大修方塊、帳號、API KEY）改用對應工具。只回傳使用者有權限的區塊。", None, NoArgs, _today_overview),
     Tool("my_profile", "我的帳號", "查目前登入者的帳號、姓名、角色與權限。", None, NoArgs, _my_profile),
     Tool("list_my_pages", "可進入的頁面", "列出目前登入者可以進入的功能頁面與網址。問「有哪些功能」「去哪裡做」時用。", None, NoArgs, _my_pages),
-    Tool("search_help", "操作說明", "查本系統的操作步驟說明。問「怎麼做」「如何」「在哪裡設定」時用。", None, HelpArgs, _search_help),
+    Tool("search_help", "操作說明", "查本系統的操作步驟說明，涵蓋大修排程、版本管控、電廠機組、帳號權限、API KEY、改密碼與登出、助理能做什麼。問「怎麼做」「如何」「在哪裡」「忘記」或問助理功能時一律先用，不論問題是否提到新增或修改。", None, HelpArgs, _search_help),
     Tool("list_fuels", "燃料清單", "列出燃料管理表：燃料名稱、類別、是否需排大修、使用中的機組數。", "power.unit.manage", NoArgs, _list_fuels),
     Tool("list_plants", "電廠清單", "列出電廠：名稱、權屬、機組數與指定日期狀態。", "power.unit.manage", PlantArgs, _list_plants),
-    Tool("list_units", "機組清單", "列出機組並可依電廠、燃料、機組名稱、狀態篩選；回傳各機組在指定日期的狀態與容量，以及合計容量。", "power.unit.manage", UnitArgs, _list_units),
+    Tool("list_units", "機組清單", "列出機組並可依電廠、燃料、機組名稱、狀態篩選；回傳各機組在指定日期的狀態與容量，以及合計容量。問機組數量、合計容量、某機組狀態時用。", "power.unit.manage", UnitArgs, _list_units),
     Tool("list_outage_years", "大修排程年度", "列出已建立大修排程的年度與各年度版本數。", "power.outage.view", NoArgs, _outage_years),
     Tool("outage_log", "大修版本紀錄", "列出某年度大修排程最近的 commit：時間、作者、說明、指向的分支與標籤。問「誰最近改了」「最近的版本」時用。", "power.outage.view", LogArgs, _outage_log),
     Tool("outage_commit_detail", "版本變更內容", "查某年度某一個版本相對上一版改了哪些大修方塊。", "power.outage.view", CommitArgs, _outage_commit),
@@ -1065,11 +1072,11 @@ TOOLS: tuple[Tool, ...] = (
     Tool("outage_units_for_year", "年度機組", "列出某年度有上線的機組，以及哪些需要排大修。", "power.outage.view", YearArgs, _outage_units),
     Tool("my_outage_workspace", "我的工作區", "查目前登入者在某年度大修排程工作區的狀態與未提交的變更。", "power.outage.view", YearArgs, _my_workspace),
     Tool("propose_plant", "電廠變更預覽", "使用者要新增或修改電廠時用：產生變更預覽，使用者按確認後才會生效。", "power.unit.manage", PlantProposeArgs, _propose_plant),
-    Tool("propose_unit", "機組變更預覽", "使用者要新增或修改機組（名稱、代碼、電廠、燃料、容量、狀態）時用：產生變更預覽，使用者按確認後才會生效。", "power.unit.manage", UnitProposeArgs, _propose_unit),
+    Tool("propose_unit", "機組變更預覽", "使用者要新增或修改機組（名稱、代碼、電廠、燃料、容量、狀態）時用：產生變更預覽，使用者按確認後才會生效。新增時電廠、機組代碼、機組名稱、主燃料、容量都要由使用者明確提供，缺任何一項先問，不要呼叫。", "power.unit.manage", UnitProposeArgs, _propose_unit),
     Tool("propose_fuel", "燃料變更預覽", "使用者要新增或修改燃料時用：產生變更預覽，使用者按確認後才會生效。", "power.unit.manage", FuelProposeArgs, _propose_fuel),
-    Tool("propose_outage_block", "大修方塊變更預覽", "使用者要在大修排程新增、移動或刪除某機組的大修方塊時用：產生只改本人工作區的預覽（不會 commit），使用者按確認後才會生效。", "power.outage.edit", OutageProposeArgs, _propose_outage),
+    Tool("propose_outage_block", "大修方塊變更預覽", "使用者要在大修排程新增、移動或刪除某機組的大修方塊時用：產生只改本人工作區的預覽（不會 commit），使用者按確認後才會生效。新增與移動需要使用者給明確的起日與迄日；只說月份或期間不明時先問，不要呼叫。整台停機不要填 outage_mw。", "power.outage.edit", OutageProposeArgs, _propose_outage),
     Tool("list_users", "帳號清單", "列出系統帳號、姓名、角色與啟用狀態。", "admin.users", NoArgs, _list_users),
-    Tool("list_roles", "角色清單", "列出角色與各角色的帳號數、權限數。", "admin.users", NoArgs, _list_roles),
+    Tool("list_roles", "角色清單", "列出角色與各角色的帳號數、權限數（不含權限明細）。問某個角色有哪些權限時改用 role_permissions。", "admin.users", NoArgs, _list_roles),
     Tool("role_permissions", "角色權限", "查某個角色擁有哪些權限。", "admin.users", RoleArgs, _role_permissions),
     Tool("audit_search", "稽核紀錄", "查稽核紀錄（登入、改密、帳號異動、大修 commit 等），最多 90 天內。", "admin.users", AuditArgs, _audit_search),
     Tool("list_api_keys", "API KEY 清單", "列出 API KEY 的名稱、前綴、狀態與到期日（不含金鑰本身）。", "admin.api_keys", NoArgs, _list_api_keys),

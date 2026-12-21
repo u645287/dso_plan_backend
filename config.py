@@ -73,6 +73,7 @@ class Settings(BaseSettings):
     OLLAMA_MODEL: str = "qwen3:8b"
     OLLAMA_NUM_CTX: int = 8192
     OLLAMA_KEEP_ALIVE: str = "30m"
+    OLLAMA_THINK: bool = False
     ASSISTANT_ENABLED: bool = True
     ASSISTANT_MAX_TOOL_ROUNDS: int = 4
     ASSISTANT_MAX_ROWS: int = 50

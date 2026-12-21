@@ -52,6 +52,7 @@ class OllamaChat:
         self.model = s.OLLAMA_MODEL
         self.num_ctx = s.OLLAMA_NUM_CTX
         self.keep_alive = s.OLLAMA_KEEP_ALIVE
+        self.think = s.OLLAMA_THINK
         self.timeout = s.ASSISTANT_TIMEOUT_SEC
 
     def _payload(self, messages: list[dict], tools: Optional[list[dict]]) -> dict:
@@ -65,7 +66,7 @@ class OllamaChat:
         if tools:
             payload["tools"] = tools
         if self.model.startswith("qwen3"):
-            payload["think"] = False
+            payload["think"] = self.think
         return payload
 
     async def stream(self, messages: list[dict], tools: Optional[list[dict]] = None) -> AsyncIterator[ChatChunk]:
