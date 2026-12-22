@@ -25,6 +25,7 @@ from routers.demo import router as demo_router
 from routers.home import router as home_router
 from routers.menu import router as menu_router
 from routers.outage import router as outage_router
+from routers.outage_reserve import router as outage_reserve_router
 from routers.power_units import router as power_units_router
 from routers.sections import router as sections_router
 
@@ -41,6 +42,7 @@ _WEB_ROUTERS = (
     demo_router,
     power_units_router,
     outage_router,
+    outage_reserve_router,
 )
 _OPERATOR_ROUTERS = (demo_operator_router,)
 
@@ -83,11 +85,22 @@ async def api_error_handler(_request: Request, exc: ApiError):
     )
 
 
+def _jsonable_errors(errors: list) -> list:
+    out = []
+    for err in errors:
+        item = dict(err)
+        ctx = item.get("ctx")
+        if isinstance(ctx, dict):
+            item["ctx"] = {k: (str(v) if isinstance(v, Exception) else v) for k, v in ctx.items()}
+        out.append(item)
+    return out
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_handler(_request: Request, exc: RequestValidationError):
     return JSONResponse(
         status_code=422,
-        content=fail("請求格式錯誤", "VALIDATION_ERROR", exc.errors()),
+        content=fail("請求格式錯誤", "VALIDATION_ERROR", _jsonable_errors(exc.errors())),
     )
 
 

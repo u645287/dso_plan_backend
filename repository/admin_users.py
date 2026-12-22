@@ -17,7 +17,7 @@ async def alist_users() -> list[dict]:
 
 async def aget_user(user_id: str) -> Optional[dict]:
     rows = await db_manager.aquery(
-        _USER_SQL + " WHERE u.user_id = CAST(:user_id AS uuid)",
+        _USER_SQL + " WHERE u.user_id = :user_id",
         {"user_id": user_id},
     )
     return rows[0] if rows else None
@@ -42,7 +42,7 @@ async def _active_admin_count(exclude_user_id: Optional[str] = None) -> int:
     """
     params: dict = {}
     if exclude_user_id:
-        sql += " AND u.user_id <> CAST(:user_id AS uuid)"
+        sql += " AND u.user_id <> :user_id"
         params["user_id"] = exclude_user_id
     rows = await db_manager.aquery(sql, params)
     return int(rows[0]["n"])
@@ -55,7 +55,7 @@ async def _user_has_admin_users(user_id: str) -> bool:
         FROM "user" u
         JOIN role_permission rp ON rp.role_id = u.role_id
         JOIN permission p ON p.permission_id = rp.permission_id
-        WHERE u.user_id = CAST(:user_id AS uuid)
+        WHERE u.user_id = :user_id
           AND u.is_active = true
           AND p.permission_name = 'admin.users'
         """,
@@ -130,7 +130,7 @@ async def aupdate_user(
         await _assert_keeps_admin(user_id)
     if user_name is not None:
         await db_manager.aexecute(
-            'UPDATE "user" SET user_name = :user_name, updated_at = now() WHERE user_id = CAST(:user_id AS uuid)',
+            'UPDATE "user" SET user_name = :user_name, updated_at = now() WHERE user_id = :user_id',
             {"user_name": user_name, "user_id": user_id},
         )
     if role_code is not None:
@@ -139,13 +139,13 @@ async def aupdate_user(
             UPDATE "user" u
             SET role_id = r.role_id, updated_at = now()
             FROM role r
-            WHERE u.user_id = CAST(:user_id AS uuid) AND r.role_code = :role_code
+            WHERE u.user_id = :user_id AND r.role_code = :role_code
             """,
             {"user_id": user_id, "role_code": role_code},
         )
     if is_active is not None:
         await db_manager.aexecute(
-            'UPDATE "user" SET is_active = :is_active, updated_at = now() WHERE user_id = CAST(:user_id AS uuid)',
+            'UPDATE "user" SET is_active = :is_active, updated_at = now() WHERE user_id = :user_id',
             {"is_active": is_active, "user_id": user_id},
         )
     if password:
@@ -153,7 +153,7 @@ async def aupdate_user(
             """
             UPDATE "user"
             SET password_hash = :pwd, must_change_password = true, updated_at = now()
-            WHERE user_id = CAST(:user_id AS uuid)
+            WHERE user_id = :user_id
             """,
             {"pwd": hash_password(password), "user_id": user_id},
         )
@@ -165,6 +165,6 @@ async def adelete_user(user_id: str) -> None:
         raise ValueError("USER_NOT_FOUND")
     await _assert_keeps_admin(user_id)
     await db_manager.aexecute(
-        'DELETE FROM "user" WHERE user_id = CAST(:user_id AS uuid)',
+        'DELETE FROM "user" WHERE user_id = :user_id',
         {"user_id": user_id},
     )

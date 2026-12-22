@@ -55,7 +55,7 @@ def _drop_test_conversations():
     yield
     while _created:
         db_manager.execute(
-            "DELETE FROM assistant_conversation WHERE conversation_id = CAST(:id AS uuid)", {"id": _created.pop()}
+            "DELETE FROM assistant_conversation WHERE conversation_id = :id", {"id": _created.pop()}
         )
 
 
@@ -69,6 +69,39 @@ def fake():
 
 def _token(account: str) -> dict:
     return auth_header(login_ready(client, account))
+
+
+_created_2027 = False
+
+
+def _drop_outage_year(year: int) -> None:
+    rows = db_manager.query("SELECT repo_id FROM outage_repo WHERE plan_year = :y", {"y": year})
+    if not rows:
+        return
+    repo_id = rows[0]["repo_id"]
+    db_manager.execute("DELETE FROM outage_workspace WHERE repo_id = :r", {"r": repo_id})
+    db_manager.execute("DELETE FROM outage_ref WHERE repo_id = :r", {"r": repo_id})
+    db_manager.execute("DELETE FROM outage_reflog WHERE repo_id = :r", {"r": repo_id})
+    db_manager.execute("DELETE FROM outage_commit WHERE repo_id = :r", {"r": repo_id})
+    db_manager.execute("DELETE FROM outage_repo WHERE repo_id = :r", {"r": repo_id})
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _assistant_master():
+    """沿用已匯入的台中主檔；若還沒有 2027 年度就暫建，測完只刪這次建立的年度。"""
+    global _created_2027
+    plant = db_manager.query("SELECT plant_id FROM plant WHERE plant_code = 'TAICHUNG'")
+    unit = db_manager.query("SELECT unit_id FROM unit WHERE unit_name = '台中#10'")
+    assert plant and unit, "助理測試需要已匯入的台中發電廠與台中#10"
+    if not db_manager.query("SELECT 1 FROM outage_repo WHERE plan_year = 2027"):
+        admin = _token("admin")
+        repo = client.post("/api/v1/power/outage/repos", headers=admin, json={"plan_year": 2027})
+        assert repo.status_code == 200, repo.text
+        _created_2027 = True
+    yield
+    if _created_2027:
+        _drop_outage_year(2027)
+        _created_2027 = False
 
 
 def _new_conversation(headers: dict) -> str:
@@ -168,7 +201,12 @@ def test_stream_runs_tool_saves_and_audits(fake):
     assert answer["model"] == "fake-model"
 
     audit = db_manager.query(
-        "SELECT detail FROM audit_logs WHERE action = 'assistant_ask' AND target = :t",
+        """
+        SELECT detail FROM audit_logs
+        WHERE action = 'assistant_ask' AND target = :t
+        ORDER BY created_at DESC
+        LIMIT 1
+        """,
         {"t": f"assistant:{cid}"},
     )
     assert audit and audit[0]["detail"]["tools"] == ["list_roles"]
@@ -184,6 +222,22 @@ def test_forced_call_to_unpermitted_tool_is_refused(fake):
     assert "admin.users" in tool["error"]
     assert not any(e == "card" for e, _ in events)
     assert "list_users" not in fake.seen_tools[0]
+
+
+def test_create_unit_without_tool_gets_one_retry(fake):
+    headers = _token("power01")
+    cid = _new_conversation(headers)
+    fake.rounds = [
+        ("請按前往填寫，到表單補齊後儲存。", []),
+        ("", [{"name": "propose_unit", "arguments": {"action": "create"}}]),
+        ("請按前往填寫，到表單補齊後儲存。", []),
+    ]
+    events = _events(_ask(headers, cid, "幫我新增一台機組").text)
+    kinds = [e for e, _ in events]
+    assert "reset" in kinds and "proposal" in kinds
+    proposal = next(d for e, d in events if e == "proposal")
+    assert proposal["form_only"] is True
+    assert proposal["kind"] == "unit.create"
 
 
 def test_ungrounded_numbers_get_one_retry(fake):
@@ -289,6 +343,7 @@ def test_every_tool_is_read_only():
         "outage_refs": {"year": year},
         "outage_blocks": {"year": year},
         "outage_units_for_year": {"year": year},
+        "outage_reserve": {"year": year},
         "my_outage_workspace": {"year": year},
         "role_permissions": {"role": "admin"},
     }
@@ -349,12 +404,13 @@ def test_propose_tools_are_read_only_and_validated():
         admin = ToolContext(await auth_repo.aget_me("admin"), await home.atoday())
         try:
             denied = await run_tool("propose_unit", {"action": "create"}, data)
-            missing = await run_tool("propose_unit", {"action": "create", "plant": "台中"}, power)
+            missing = await run_tool("propose_unit", {"action": "create", "plant": "台中發電廠"}, power)
+            plant_draft = await run_tool("propose_plant", {"action": "create"}, power)
             created = await run_tool(
                 "propose_unit",
                 {
                     "action": "create",
-                    "plant": "台中",
+                    "plant": "台中發電廠",
                     "unit_code": "TC-ASSIST",
                     "unit_name": "助理測試機組",
                     "primary_fuel": "燃煤",
@@ -368,7 +424,7 @@ def test_propose_tools_are_read_only_and_validated():
                 power,
             )
             draft = await assistant_queries.aworkspace_draft(2027, admin.user["user_id"])
-            tc1 = next(u for u in await outage_vcs.aunits_for_year(2027) if u["unit_code"] == "TC-1")
+            tc1 = next(u for u in await outage_vcs.aunits_for_year(2027) if u["unit_name"] == "台中#10")
             taken = [(b["start"], b["end"]) for b in draft["blocks"] if b["unit_id"] == tc1["unit_id"]]
             start = next(
                 d
@@ -380,20 +436,25 @@ def test_propose_tools_are_read_only_and_validated():
                 {
                     "year": 2027,
                     "action": "add",
-                    "unit": "台中#1",
+                    "unit": "台中#10",
                     "start": start.isoformat(),
                     "end": (start + timedelta(days=9)).isoformat(),
                 },
                 admin,
             )
-            return denied, missing, created, unknown, block, draft["branch"]
+            return denied, missing, plant_draft, created, unknown, block, draft["branch"]
         finally:
             await db_manager.adispose()
 
-    denied, missing, created, unknown, block, branch = asyncio.run(go())
+    denied, missing, plant_draft, created, unknown, block, branch = asyncio.run(go())
     assert denied.ok is False and "權限" in denied.payload["message"]
-    assert missing.ok is False
+    assert missing.ok and missing.proposal and missing.proposal["form_only"] is True
+    assert missing.proposal["form"]["dialog"] == "unit"
+    assert missing.proposal["body"]["unit_code"] == ""
+    assert plant_draft.ok and plant_draft.proposal and plant_draft.proposal["form_only"] is True
+    assert plant_draft.proposal["form"]["dialog"] == "plant"
     assert created.ok and created.proposal and created.proposal["endpoint"] == "/power/units"
+    assert created.proposal["form_only"] is True
     assert created.proposal["status"] == "pending"
     assert unknown.ok is False
     assert block.ok and block.proposal["kind"] == "outage.block"
@@ -414,7 +475,7 @@ def test_proposal_stream_result_is_owner_only(fake):
                     "name": "propose_unit",
                     "arguments": {
                         "action": "create",
-                        "plant": "台中電廠",
+                        "plant": "台中發電廠",
                         "unit_code": "TC-ASSIST2",
                         "unit_name": "助理測試機組二",
                         "primary_fuel": "燃煤",
@@ -423,7 +484,7 @@ def test_proposal_stream_result_is_owner_only(fake):
                 }
             ],
         ),
-        ("請在畫面上按確認才會生效。", []),
+        ("請按前往填寫，到表單補齊後儲存。", []),
     ]
     events = _events(
         _ask(headers, cid, "幫我新增一台機組", {"path": "/power/units"}).text

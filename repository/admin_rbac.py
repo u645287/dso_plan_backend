@@ -27,7 +27,7 @@ async def aget_role(role_id: str) -> Optional[dict]:
                COUNT(DISTINCT u.user_id) AS user_count
         FROM role r
         LEFT JOIN "user" u ON u.role_id = r.role_id
-        WHERE r.role_id = CAST(:role_id AS uuid)
+        WHERE r.role_id = :role_id
         GROUP BY r.role_id, r.role_code, r.role_name, r.description, r.is_system
         """,
         {"role_id": role_id},
@@ -40,7 +40,7 @@ async def aget_role(role_id: str) -> Optional[dict]:
         SELECT p.permission_name
         FROM role_permission rp
         JOIN permission p ON p.permission_id = rp.permission_id
-        WHERE rp.role_id = CAST(:role_id AS uuid)
+        WHERE rp.role_id = :role_id
         ORDER BY p.permission_name
         """,
         {"role_id": role_id},
@@ -83,19 +83,19 @@ async def aupdate_role(role_id: str, *, role_name: Optional[str], description: O
         dup = await db_manager.aquery(
             """
             SELECT 1 AS ok FROM role
-            WHERE role_name = :role_name AND role_id <> CAST(:role_id AS uuid)
+            WHERE role_name = :role_name AND role_id <> :role_id
             """,
             {"role_name": role_name, "role_id": role_id},
         )
         if dup:
             raise ValueError("ROLE_EXISTS")
         await db_manager.aexecute(
-            "UPDATE role SET role_name = :role_name WHERE role_id = CAST(:role_id AS uuid)",
+            "UPDATE role SET role_name = :role_name WHERE role_id = :role_id",
             {"role_name": role_name, "role_id": role_id},
         )
     if description is not None:
         await db_manager.aexecute(
-            "UPDATE role SET description = :description WHERE role_id = CAST(:role_id AS uuid)",
+            "UPDATE role SET description = :description WHERE role_id = :role_id",
             {"description": description or None, "role_id": role_id},
         )
     detail = await aget_role(role_id)
@@ -113,7 +113,7 @@ async def adelete_role(role_id: str) -> None:
     if int(current["user_count"] or 0) > 0:
         raise ValueError("ROLE_IN_USE")
     await db_manager.aexecute(
-        "DELETE FROM role WHERE role_id = CAST(:role_id AS uuid)",
+        "DELETE FROM role WHERE role_id = :role_id",
         {"role_id": role_id},
     )
 
@@ -134,14 +134,14 @@ async def aupdate_role_permissions(role_id: str, permissions: list[str]) -> dict
         raise ValueError("PERMISSION_NOT_FOUND")
     async with db_manager.atransaction() as tx:
         await tx.execute(
-            "DELETE FROM role_permission WHERE role_id = CAST(:role_id AS uuid)",
+            "DELETE FROM role_permission WHERE role_id = :role_id",
             {"role_id": role_id},
         )
         for name in wanted:
             await tx.execute(
                 """
                 INSERT INTO role_permission (role_id, permission_id)
-                VALUES (CAST(:role_id AS uuid), CAST(:permission_id AS uuid))
+                VALUES (:role_id, :permission_id)
                 """,
                 {"role_id": role_id, "permission_id": str(by_name[name])},
             )
@@ -193,7 +193,7 @@ async def aupdate_permission(
     description: Optional[str],
 ) -> dict:
     rows = await db_manager.aquery(
-        "SELECT permission_id FROM permission WHERE permission_id = CAST(:permission_id AS uuid)",
+        "SELECT permission_id FROM permission WHERE permission_id = :permission_id",
         {"permission_id": permission_id},
     )
     if not rows:
@@ -203,7 +203,7 @@ async def aupdate_permission(
             """
             UPDATE permission
             SET display_name = :display_name
-            WHERE permission_id = CAST(:permission_id AS uuid)
+            WHERE permission_id = :permission_id
             """,
             {"display_name": display_name, "permission_id": permission_id},
         )
@@ -212,7 +212,7 @@ async def aupdate_permission(
             """
             UPDATE permission
             SET description = :description
-            WHERE permission_id = CAST(:permission_id AS uuid)
+            WHERE permission_id = :permission_id
             """,
             {"description": description or None, "permission_id": permission_id},
         )
@@ -220,7 +220,7 @@ async def aupdate_permission(
         """
         SELECT permission_id, permission_name, display_name, description, is_system
         FROM permission
-        WHERE permission_id = CAST(:permission_id AS uuid)
+        WHERE permission_id = :permission_id
         """,
         {"permission_id": permission_id},
     )
@@ -232,7 +232,7 @@ async def adelete_permission(permission_id: str) -> None:
         """
         SELECT permission_name, is_system
         FROM permission
-        WHERE permission_id = CAST(:permission_id AS uuid)
+        WHERE permission_id = :permission_id
         """,
         {"permission_id": permission_id},
     )
@@ -247,6 +247,6 @@ async def adelete_permission(permission_id: str) -> None:
     if used:
         raise ValueError("PERMISSION_IN_USE")
     await db_manager.aexecute(
-        "DELETE FROM permission WHERE permission_id = CAST(:permission_id AS uuid)",
+        "DELETE FROM permission WHERE permission_id = :permission_id",
         {"permission_id": permission_id},
     )

@@ -25,7 +25,8 @@ settings = get_settings()
 router = APIRouter(prefix=f"{settings.API_PREFIX}/assistant", tags=["首頁助理"])
 
 _PERM = "assistant.use"
-UuidPath = Annotated[str, Path(pattern=r"^[0-9a-fA-F-]{36}$")]
+IdPath = Annotated[int, Path(ge=1)]
+ProposalPath = Annotated[str, Path(pattern=r"^[0-9a-fA-F-]{36}$")]
 _warming: set[asyncio.Task] = set()
 
 _SUGGESTIONS = (
@@ -79,14 +80,14 @@ async def create_conversation(body: ConversationCreateBody, user: dict = Depends
 
 
 @router.get("/conversations/{conversation_id}")
-async def get_conversation(conversation_id: UuidPath, user: dict = Depends(require_permission(_PERM))):
+async def get_conversation(conversation_id: IdPath, user: dict = Depends(require_permission(_PERM))):
     conv = await _owned(user, conversation_id)
     return ok({**conv, "messages": await repo.alist_messages(conversation_id)})
 
 
 @router.patch("/conversations/{conversation_id}")
 async def update_conversation(
-    conversation_id: UuidPath, body: ConversationUpdateBody, user: dict = Depends(require_permission(_PERM))
+    conversation_id: IdPath, body: ConversationUpdateBody, user: dict = Depends(require_permission(_PERM))
 ):
     row = await repo.aupdate_conversation(user["user_id"], conversation_id, body.title, body.archived)
     if row is None:
@@ -95,7 +96,7 @@ async def update_conversation(
 
 
 @router.delete("/conversations/{conversation_id}")
-async def delete_conversation(conversation_id: UuidPath, user: dict = Depends(require_permission(_PERM))):
+async def delete_conversation(conversation_id: IdPath, user: dict = Depends(require_permission(_PERM))):
     if not await repo.adelete_conversation(user["user_id"], conversation_id):
         raise ApiError(404, "找不到這段對話", "CONVERSATION_NOT_FOUND")
     return ok(None, "已刪除對話")
@@ -107,7 +108,7 @@ def _sse(event: str, data: dict) -> str:
 
 @router.post("/conversations/{conversation_id}/messages")
 async def ask(
-    conversation_id: UuidPath,
+    conversation_id: IdPath,
     body: MessageBody,
     request: Request,
     user: dict = Depends(require_permission(_PERM)),
@@ -141,7 +142,7 @@ async def ask(
 
 
 @router.post("/messages/{message_id}/feedback")
-async def feedback(message_id: UuidPath, body: FeedbackBody, user: dict = Depends(require_permission(_PERM))):
+async def feedback(message_id: IdPath, body: FeedbackBody, user: dict = Depends(require_permission(_PERM))):
     if not await repo.aset_feedback(user["user_id"], message_id, body.score, body.note):
         raise ApiError(404, "找不到這則回答", "MESSAGE_NOT_FOUND")
     return ok(None, "已收到回饋")
@@ -149,8 +150,8 @@ async def feedback(message_id: UuidPath, body: FeedbackBody, user: dict = Depend
 
 @router.post("/messages/{message_id}/proposals/{proposal_id}/result")
 async def proposal_result(
-    message_id: UuidPath,
-    proposal_id: UuidPath,
+    message_id: IdPath,
+    proposal_id: ProposalPath,
     body: ProposalResultBody,
     request: Request,
     user: dict = Depends(require_permission(_PERM)),

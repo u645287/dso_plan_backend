@@ -18,7 +18,7 @@ async def alist_conversations(user_id: str, include_archived: bool = False, limi
         f"""
         SELECT {_CONV_COLS}
         FROM assistant_conversation
-        WHERE user_id = CAST(:u AS uuid) AND (CAST(:show_all AS boolean) OR NOT archived)
+        WHERE user_id = :u AND (CAST(:show_all AS boolean) OR NOT archived)
         ORDER BY updated_at DESC
         LIMIT :n
         """,
@@ -30,7 +30,7 @@ async def acreate_conversation(user_id: str, title: Optional[str] = None) -> dic
     return await db_manager.aexecute_returning(
         f"""
         INSERT INTO assistant_conversation (user_id, title)
-        VALUES (CAST(:u AS uuid), :t)
+        VALUES (:u, :t)
         RETURNING {_CONV_COLS}
         """,
         {"u": user_id, "t": (title or DEFAULT_TITLE)[:64]},
@@ -41,7 +41,7 @@ async def aget_conversation(user_id: str, conversation_id: str) -> Optional[dict
     rows = await db_manager.aquery(
         f"""
         SELECT {_CONV_COLS} FROM assistant_conversation
-        WHERE conversation_id = CAST(:c AS uuid) AND user_id = CAST(:u AS uuid)
+        WHERE conversation_id = :c AND user_id = :u
         """,
         {"c": conversation_id, "u": user_id},
     )
@@ -52,7 +52,7 @@ async def alist_messages(conversation_id: str) -> list[dict]:
     return await db_manager.aquery(
         f"""
         SELECT {_MSG_COLS} FROM assistant_message
-        WHERE conversation_id = CAST(:c AS uuid)
+        WHERE conversation_id = :c
         ORDER BY created_at
         """,
         {"c": conversation_id},
@@ -64,7 +64,7 @@ async def arecent_history(conversation_id: str, turns: int) -> list[dict]:
         """
         SELECT role, content FROM (
             SELECT role, content, created_at FROM assistant_message
-            WHERE conversation_id = CAST(:c AS uuid)
+            WHERE conversation_id = :c
             ORDER BY created_at DESC
             LIMIT :n
         ) recent ORDER BY created_at
@@ -83,7 +83,7 @@ async def aupdate_conversation(
         SET title = COALESCE(CAST(:t AS varchar), title),
             archived = COALESCE(CAST(:a AS boolean), archived),
             updated_at = now()
-        WHERE conversation_id = CAST(:c AS uuid) AND user_id = CAST(:u AS uuid)
+        WHERE conversation_id = :c AND user_id = :u
         RETURNING {_CONV_COLS}
         """,
         {"t": title[:64] if title else None, "a": archived, "c": conversation_id, "u": user_id},
@@ -94,7 +94,7 @@ async def adelete_conversation(user_id: str, conversation_id: str) -> bool:
     n = await db_manager.aexecute(
         """
         DELETE FROM assistant_conversation
-        WHERE conversation_id = CAST(:c AS uuid) AND user_id = CAST(:u AS uuid)
+        WHERE conversation_id = :c AND user_id = :u
         """,
         {"c": conversation_id, "u": user_id},
     )
@@ -119,7 +119,7 @@ async def aadd_message(
             INSERT INTO assistant_message (
                 conversation_id, role, content, tool_trace, proposals, model, latency_ms, prompt_tokens, completion_tokens
             )
-            VALUES (CAST(:c AS uuid), :role, :content, :trace, :proposals, :model, :latency, :pt, :ct)
+            VALUES (:c, :role, :content, :trace, :proposals, :model, :latency, :pt, :ct)
             RETURNING {_MSG_COLS}
             """,
             {
@@ -140,7 +140,7 @@ async def aadd_message(
             UPDATE assistant_conversation
             SET updated_at = now(),
                 title = CASE WHEN CAST(:t AS varchar) IS NOT NULL AND title = :default THEN CAST(:t AS varchar) ELSE title END
-            WHERE conversation_id = CAST(:c AS uuid)
+            WHERE conversation_id = :c
             """,
             {"c": conversation_id, "t": title, "default": DEFAULT_TITLE},
         )
@@ -157,9 +157,9 @@ async def aset_proposal_result(
             SELECT m.proposals
             FROM assistant_message m
             JOIN assistant_conversation c ON c.conversation_id = m.conversation_id
-            WHERE m.message_id = CAST(:m AS uuid)
+            WHERE m.message_id = :m
               AND m.role = 'assistant'
-              AND c.user_id = CAST(:u AS uuid)
+              AND c.user_id = :u
             FOR UPDATE OF m
             """,
             {"m": message_id, "u": user_id},
@@ -186,7 +186,7 @@ async def aset_proposal_result(
         await tx.execute(
             """
             UPDATE assistant_message SET proposals = :p
-            WHERE message_id = CAST(:m AS uuid)
+            WHERE message_id = :m
             """,
             {"p": proposals, "m": message_id},
         )
@@ -199,10 +199,10 @@ async def aset_feedback(user_id: str, message_id: str, score: int, note: Optiona
         UPDATE assistant_message m
         SET feedback = :s, feedback_note = :note
         FROM assistant_conversation c
-        WHERE m.message_id = CAST(:m AS uuid)
+        WHERE m.message_id = :m
           AND m.role = 'assistant'
           AND c.conversation_id = m.conversation_id
-          AND c.user_id = CAST(:u AS uuid)
+          AND c.user_id = :u
         """,
         {"s": score, "note": note, "m": message_id, "u": user_id},
     )

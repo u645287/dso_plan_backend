@@ -5,7 +5,7 @@ from pydantic import Field
 from schemas.base import StrictModel
 
 HexColor = Field(pattern=r"^#[0-9A-Fa-f]{6}$")
-Uuid = Annotated[str, Field(pattern=r"^[0-9a-fA-F-]{36}$")]
+Id = Annotated[int, Field(ge=1)]
 DateStr = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 
 
@@ -40,24 +40,57 @@ class UnitPeriod(StrictModel):
     effective_to: Optional[DateStr] = None
     status: Literal["test", "commercial"]
     capacity_mw: float = Field(gt=0, le=100000)
+    primary_fuel_id: Id
+    secondary_fuel_id: Optional[Id] = None
 
 
 class UnitBody(StrictModel):
-    plant_id: Uuid
+    plant_id: Id
     unit_code: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
     unit_name: str = Field(min_length=1, max_length=64)
-    primary_fuel_id: Uuid
-    secondary_fuel_id: Optional[Uuid] = None
+    ownership: Literal["own", "ipp"] = "own"
+    review_pending: bool = False
+    review_note: Optional[str] = Field(None, max_length=500)
     sort_order: int = 0
+    elec_ids: list[str] = []
     periods: list[UnitPeriod] = []
+
+
+class GdisImportConfirm(StrictModel):
+    batch_id: Id
+    clear_demo: bool = True
+
+
+class GdisLinkCreate(StrictModel):
+    gdis_unit_id: Id
+    unit_number: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    link_role: Literal["B", "C", "L", "K"]
+    unit_name: Optional[str] = Field(None, max_length=128)
+
+
+class GdisLinkUpdate(StrictModel):
+    unit_id: Id
+    unit_number: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    link_role: Literal["B", "C", "L", "K"]
+    unit_name: Optional[str] = Field(None, max_length=128)
 
 
 class Block(StrictModel):
     block_id: str = Field(min_length=1, max_length=64)
-    unit_id: Uuid
+    unit_id: Id
     start: DateStr
     end: DateStr
     outage_mw: Optional[float] = Field(None, gt=0, le=100000)
+    note: str = Field("", max_length=200)
+
+
+class AdjustBlock(StrictModel):
+    adj_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=64)
+    start: DateStr
+    end: DateStr
+    day_mw: float = Field(0, ge=-1_000_000, le=1_000_000)
+    night_mw: float = Field(0, ge=-1_000_000, le=1_000_000)
     note: str = Field("", max_length=200)
 
 
@@ -66,8 +99,9 @@ class CreateRepoBody(StrictModel):
 
 
 class SaveWorkspaceBody(StrictModel):
-    base_commit_id: str
+    base_commit_id: Id
     blocks: list[Block]
+    adjustments: Optional[list[AdjustBlock]] = None
     expected_version: Optional[str] = None
 
 
@@ -77,7 +111,7 @@ class CheckoutBody(StrictModel):
 
 class CommitBody(StrictModel):
     message: str = Field(min_length=1, max_length=500)
-    expected_head: str
+    expected_head: Id
     expected_version: Optional[str] = None
 
 
@@ -91,18 +125,18 @@ class ResolveBody(StrictModel):
 
 class BranchBody(StrictModel):
     name: str = Field(min_length=1, max_length=64)
-    commit_id: str
+    commit_id: Id
 
 
 class TagBody(StrictModel):
     name: str = Field(min_length=1, max_length=64)
-    commit_id: str
+    commit_id: Id
 
 
 class ResetBody(StrictModel):
     branch: str
-    commit_id: str
+    commit_id: Id
 
 
 class RevertBody(StrictModel):
-    commit_id: str
+    commit_id: Id

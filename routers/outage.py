@@ -108,7 +108,8 @@ async def get_workspace(year: Year, user: dict = Depends(require_permission(VIEW
 async def save_workspace(year: Year, body: SaveWorkspaceBody, user: dict = Depends(require_permission(EDIT))):
     try:
         blocks = [b.model_dump() for b in body.blocks]
-        return ok(await vcs.asave_workspace(year, user, body.base_commit_id, blocks, body.expected_version))
+        adjustments = [a.model_dump() for a in body.adjustments] if body.adjustments is not None else None
+        return ok(await vcs.asave_workspace(year, user, body.base_commit_id, blocks, body.expected_version, adjustments))
     except ValueError as exc:
         _raise(exc)
 
@@ -263,7 +264,7 @@ async def log(year: Year, user: dict = Depends(require_permission(VIEW))):
 
 
 @router.get("/repos/{year}/commits/{commit_id}")
-async def commit_detail(year: Year, commit_id: str, user: dict = Depends(require_permission(VIEW))):
+async def commit_detail(year: Year, commit_id: int, user: dict = Depends(require_permission(VIEW))):
     try:
         return ok(await vcs.acommit_detail(year, commit_id))
     except ValueError as exc:
@@ -273,8 +274,8 @@ async def commit_detail(year: Year, commit_id: str, user: dict = Depends(require
 @router.get("/repos/{year}/diff")
 async def diff(
     year: Year,
-    a: str = Query(...),
-    b: str = Query(...),
+    a: int = Query(..., ge=1),
+    b: int = Query(..., ge=1),
     user: dict = Depends(require_permission(VIEW)),
 ):
     try:

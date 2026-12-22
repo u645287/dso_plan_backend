@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import re
-import uuid
 from typing import Any, Optional
 
 from database.manager import db_manager
@@ -26,11 +25,10 @@ def _check_ref_name(name: str) -> str:
     return name
 
 
-def _is_uuid(value: str) -> bool:
+def _is_id(value) -> bool:
     try:
-        uuid.UUID(str(value))
-        return True
-    except ValueError:
+        return int(value) >= 1
+    except (TypeError, ValueError):
         return False
 
 
@@ -48,8 +46,9 @@ async def _repo(tx, year: int, lock: bool = False) -> dict:
 
 
 async def _commit(tx, repo_id: str, commit_id: str) -> dict:
-    if not _is_uuid(commit_id):
+    if not _is_id(commit_id):
         raise VcsError("COMMIT_NOT_FOUND")
+    commit_id = int(commit_id)
     rows = await tx.query(
         """
         SELECT commit_id, parents::text[] AS parents, snapshot, message, author, created_at
@@ -66,8 +65,9 @@ def _commit_out(row: dict) -> dict:
     snap = row.get("snapshot") or {}
     return {
         "commit_id": row["commit_id"],
-        "parents": list(row.get("parents") or []),
+        "parents": [int(x) for x in (row.get("parents") or [])],
         "blocks": core.sorted_blocks(snap.get("blocks") or []),
+        "adjustments": core.sorted_adjustments(snap.get("adjustments") or []),
         "message": row["message"],
         "author": row["author"],
         "created_at": row["created_at"].isoformat() if hasattr(row["created_at"], "isoformat") else str(row["created_at"]),
@@ -87,13 +87,18 @@ async def _graph(tx, repo_id: str) -> tuple[dict[str, list[str]], dict[str, str]
         "SELECT commit_id, parents::text[] AS parents, created_at FROM outage_commit WHERE repo_id = :r",
         {"r": repo_id},
     )
-    graph = {r["commit_id"]: list(r["parents"] or []) for r in rows}
+    graph = {r["commit_id"]: [int(x) for x in (r["parents"] or [])] for r in rows}
     created = {r["commit_id"]: r["created_at"].isoformat() for r in rows}
     return graph, created
 
 
 async def unit_periods(tx=None) -> dict[str, list[dict]]:
-    sql = "SELECT unit_id, effective_from, effective_to, status, capacity_mw FROM unit_period ORDER BY effective_from"
+    sql = """
+        SELECT up.unit_id, up.effective_from, up.effective_to, up.status, up.capacity_mw, f.outage_exempt
+        FROM unit_period up
+        JOIN fuel f ON f.fuel_id = up.primary_fuel_id
+        ORDER BY up.effective_from
+    """
     rows = await (tx.query(sql) if tx else db_manager.aquery(sql))
     out: dict[str, list[dict]] = {}
     for r in rows:
@@ -103,6 +108,7 @@ async def unit_periods(tx=None) -> dict[str, list[dict]]:
                 "effective_to": r["effective_to"],
                 "status": r["status"],
                 "capacity_mw": float(r["capacity_mw"]),
+                "outage_exempt": bool(r["outage_exempt"]),
             }
         )
     units = await (tx.query("SELECT unit_id FROM unit") if tx else db_manager.aquery("SELECT unit_id FROM unit"))
@@ -112,14 +118,25 @@ async def unit_periods(tx=None) -> dict[str, list[dict]]:
 
 
 async def exempt_units(tx) -> frozenset[str]:
-    rows = await tx.query(
-        "SELECT u.unit_id FROM unit u JOIN fuel f ON f.fuel_id = u.primary_fuel_id WHERE f.outage_exempt"
+    periods = await unit_periods(tx)
+    return frozenset(
+        unit_id
+        for unit_id, rows in periods.items()
+        if rows and all(row.get("outage_exempt") for row in rows)
     )
+
+
+async def pending_units(tx) -> frozenset[str]:
+    rows = await tx.query("SELECT unit_id FROM unit WHERE review_pending")
     return frozenset(r["unit_id"] for r in rows)
 
 
-async def _issues(tx, blocks: list[dict], year: int) -> list[dict]:
-    return core.validate_blocks(blocks, year, await unit_periods(tx), await exempt_units(tx))
+async def _issues(tx, blocks: list[dict], year: int, adjustments: Optional[list[dict]] = None) -> list[dict]:
+    issues = core.validate_blocks(
+        blocks, year, await unit_periods(tx), await exempt_units(tx), await pending_units(tx)
+    )
+    issues.extend(core.validate_adjustments(adjustments or [], year))
+    return issues
 
 
 async def _reflog(tx, repo_id: str, ref_name: str, old: Optional[str], new: Optional[str], action: str, actor: str):
@@ -143,17 +160,28 @@ async def _move_branch(tx, repo_id: str, name: str, old: Optional[str], new: str
     await _reflog(tx, repo_id, name, old, new, action, actor)
 
 
-async def _insert_commit(tx, repo_id: str, parents: list[str], blocks: list[dict], message: str, author: str) -> str:
+async def _insert_commit(
+    tx,
+    repo_id: str,
+    parents: list[str],
+    blocks: list[dict],
+    message: str,
+    author: str,
+    adjustments: Optional[list[dict]] = None,
+) -> str:
     row = await tx.execute_returning(
         """
         INSERT INTO outage_commit (repo_id, parents, snapshot, message, author)
-        VALUES (:r, CAST(:p AS uuid[]), :s, :m, :a)
+        VALUES (:r, CAST(:p AS bigint[]), :s, :m, :a)
         RETURNING commit_id
         """,
         {
             "r": repo_id,
-            "p": "{" + ",".join(parents) + "}",
-            "s": {"blocks": core.sorted_blocks(blocks)},
+            "p": "{" + ",".join(str(x) for x in parents) + "}",
+            "s": {
+                "blocks": core.sorted_blocks(blocks),
+                "adjustments": core.sorted_adjustments(adjustments or []),
+            },
             "m": message.strip(),
             "a": author,
         },
@@ -186,7 +214,7 @@ async def acreate_repo(year: int, actor: str) -> dict:
             """,
             {"y": year, "t": f"{year} 年度大修排程", "u": actor},
         )
-        cid = await _insert_commit(tx, repo["repo_id"], [], [], f"建立 {year} 年度大修排程", actor)
+        cid = await _insert_commit(tx, repo["repo_id"], [], [], f"建立 {year} 年度大修排程", actor, [])
         await tx.execute(
             """
             INSERT INTO outage_ref (repo_id, ref_type, name, commit_id, updated_by)
@@ -199,12 +227,37 @@ async def acreate_repo(year: int, actor: str) -> dict:
 
 
 async def aunits_for_year(year: int) -> list[dict]:
-    from repository.power_units import alist_units
+    from datetime import date
+
+    from repository.power_units import alist_units, apply_fuel_snapshot
 
     units = await alist_units()
+    year_start = date(year, 1, 1)
+    year_end = date(year + 1, 1, 1)
     for u in units:
+        hit = []
+        for p in u["periods"]:
+            start = p["effective_from"]
+            end = p.get("effective_to")
+            start_d = start if hasattr(start, "year") else date.fromisoformat(str(start)[:10])
+            end_d = date.fromisoformat(str(end)[:10]) if end else date(9999, 12, 31)
+            if start_d < year_end and year_start < end_d:
+                hit.append(p)
         u["in_year"] = overlaps_year(u["periods"], year)
-        u["schedulable"] = u["in_year"] and not u["outage_exempt"]
+        covering = next(
+            (
+                p
+                for p in hit
+                if date.fromisoformat(str(p["effective_from"])[:10]) <= year_start
+                and (not p.get("effective_to") or year_start < date.fromisoformat(str(p["effective_to"])[:10]))
+            ),
+            hit[0] if hit else None,
+        )
+        if covering:
+            apply_fuel_snapshot(u, covering)
+        exempt = bool(hit) and all(p.get("outage_exempt") for p in hit)
+        u["outage_exempt"] = exempt
+        u["schedulable"] = u["in_year"] and not exempt and not u.get("review_pending")
     return units
 
 
@@ -213,7 +266,7 @@ async def aunits_for_year(year: int) -> list[dict]:
 
 async def _workspace_row(tx, repo_id: str, user: dict, lock: bool = False) -> dict:
     sql = f"""
-        SELECT branch_name, base_commit_id, blocks, merge_head_id, merge_label, conflicts, updated_at
+        SELECT branch_name, base_commit_id, blocks, adjustments, merge_head_id, merge_label, conflicts, updated_at
         FROM outage_workspace WHERE repo_id = :r AND user_id = :u {'FOR UPDATE' if lock else ''}
     """
     rows = await tx.query(sql, {"r": repo_id, "u": user["user_id"]})
@@ -223,11 +276,18 @@ async def _workspace_row(tx, repo_id: str, user: dict, lock: bool = False) -> di
     base = await _commit(tx, repo_id, head)
     await tx.execute(
         """
-        INSERT INTO outage_workspace (repo_id, user_id, branch_name, base_commit_id, blocks)
-        VALUES (:r, :u, :b, :c, :blocks)
+        INSERT INTO outage_workspace (repo_id, user_id, branch_name, base_commit_id, blocks, adjustments)
+        VALUES (:r, :u, :b, :c, :blocks, :adjustments)
         ON CONFLICT (repo_id, user_id) DO NOTHING
         """,
-        {"r": repo_id, "u": user["user_id"], "b": MAIN, "c": head, "blocks": base["blocks"]},
+        {
+            "r": repo_id,
+            "u": user["user_id"],
+            "b": MAIN,
+            "c": head,
+            "blocks": base["blocks"],
+            "adjustments": base["adjustments"],
+        },
     )
     rows = await tx.query(sql, {"r": repo_id, "u": user["user_id"]})
     return rows[0]
@@ -246,8 +306,10 @@ async def _state(tx, repo: dict, user: dict) -> dict:
     ws = await _workspace_row(tx, repo["repo_id"], user)
     base = await _commit(tx, repo["repo_id"], ws["base_commit_id"])
     blocks = core.sorted_blocks(ws["blocks"] or [])
+    adjustments = core.sorted_adjustments(ws.get("adjustments") or [])
     head = await _branch_head(tx, repo["repo_id"], ws["branch_name"]) if ws["branch_name"] else None
-    issues = await _issues(tx, blocks, repo["plan_year"])
+    issues = await _issues(tx, blocks, repo["plan_year"], adjustments)
+    dirty = not core.same_blocks(blocks, base["blocks"]) or not core.same_adjustments(adjustments, base["adjustments"])
     return {
         "plan_year": repo["plan_year"],
         "title": repo["title"],
@@ -258,8 +320,10 @@ async def _state(tx, repo: dict, user: dict) -> dict:
         "head_commit_id": head,
         "behind": head is not None and head != ws["base_commit_id"],
         "blocks": blocks,
-        "dirty": not core.same_blocks(blocks, base["blocks"]),
+        "adjustments": adjustments,
+        "dirty": dirty,
         "changes": core.diff_blocks(base["blocks"], blocks),
+        "adjust_changes": core.diff_adjustments(base["adjustments"], adjustments),
         "merge_head_id": ws["merge_head_id"],
         "merge_label": ws["merge_label"],
         "conflicts": ws["conflicts"] or [],
@@ -285,20 +349,36 @@ def _check_version(ws: dict, expected: Optional[str]) -> None:
 
 
 async def asave_workspace(
-    year: int, user: dict, base_commit_id: str, blocks: list[dict], expected_version: Optional[str] = None
+    year: int,
+    user: dict,
+    base_commit_id: str,
+    blocks: list[dict],
+    expected_version: Optional[str] = None,
+    adjustments: Optional[list[dict]] = None,
 ) -> dict:
     async with db_manager.atransaction() as tx:
         repo = await _repo(tx, year)
         ws = await _workspace_row(tx, repo["repo_id"], user, lock=True)
         if ws["branch_name"] is None:
             raise VcsError("DETACHED_READONLY")
-        if ws["base_commit_id"] != base_commit_id:
+        if int(ws["base_commit_id"]) != int(base_commit_id):
             raise VcsError("WORKSPACE_STALE")
         _check_version(ws, expected_version)
         ids = [b["block_id"] for b in blocks]
         if len(ids) != len(set(ids)):
             raise VcsError("INVALID_BLOCKS", [{"block_id": "", "code": "DUPLICATE_ID", "message": "方塊代碼重複"}])
-        await _store_workspace(tx, repo["repo_id"], user, blocks=core.sorted_blocks(blocks))
+        if adjustments is None:
+            adjustments = ws.get("adjustments") or []
+        adj_ids = [a["adj_id"] for a in adjustments]
+        if len(adj_ids) != len(set(adj_ids)):
+            raise VcsError("INVALID_BLOCKS", [{"adj_id": "", "code": "DUPLICATE_ID", "message": "調整項代碼重複"}])
+        await _store_workspace(
+            tx,
+            repo["repo_id"],
+            user,
+            blocks=core.sorted_blocks(blocks),
+            adjustments=core.sorted_adjustments(adjustments),
+        )
         return await _state(tx, repo, user)
 
 
@@ -308,13 +388,24 @@ async def adiscard(year: int, user: dict) -> dict:
         ws = await _workspace_row(tx, repo["repo_id"], user, lock=True)
         base = await _commit(tx, repo["repo_id"], ws["base_commit_id"])
         await _store_workspace(
-            tx, repo["repo_id"], user, blocks=base["blocks"], merge_head_id=None, merge_label=None, conflicts=[]
+            tx,
+            repo["repo_id"],
+            user,
+            blocks=base["blocks"],
+            adjustments=base["adjustments"],
+            merge_head_id=None,
+            merge_label=None,
+            conflicts=[],
         )
         return await _state(tx, repo, user)
 
 
 def _busy(ws: dict, base: dict) -> bool:
-    return bool(ws["merge_label"]) or not core.same_blocks(ws["blocks"] or [], base["blocks"])
+    return (
+        bool(ws["merge_label"])
+        or not core.same_blocks(ws["blocks"] or [], base["blocks"])
+        or not core.same_adjustments(ws.get("adjustments") or [], base["adjustments"])
+    )
 
 
 async def acheckout(year: int, user: dict, target: str) -> dict:
@@ -338,6 +429,7 @@ async def acheckout(year: int, user: dict, target: str) -> dict:
             branch_name=branch,
             base_commit_id=head,
             blocks=snap["blocks"],
+            adjustments=snap["adjustments"],
             merge_head_id=None,
             merge_label=None,
             conflicts=[],
@@ -365,22 +457,35 @@ async def acommit(
         head = await _branch_head(tx, repo["repo_id"], branch)
         if head is None:
             raise VcsError("BRANCH_NOT_FOUND")
-        if head != expected_head or head != ws["base_commit_id"]:
+        if int(head) != int(expected_head) or int(head) != int(ws["base_commit_id"]):
             raise VcsError("BRANCH_MOVED", {"head_commit_id": head})
         if ws["conflicts"]:
             raise VcsError("CONFLICTS_PENDING")
         blocks = core.sorted_blocks(ws["blocks"] or [])
+        adjustments = core.sorted_adjustments(ws.get("adjustments") or [])
         base = await _commit(tx, repo["repo_id"], head)
-        if not ws["merge_head_id"] and core.same_blocks(blocks, base["blocks"]):
+        if (
+            not ws["merge_head_id"]
+            and core.same_blocks(blocks, base["blocks"])
+            and core.same_adjustments(adjustments, base["adjustments"])
+        ):
             raise VcsError("NOTHING_TO_COMMIT")
-        issues = await _issues(tx, blocks, repo["plan_year"])
+        issues = await _issues(tx, blocks, repo["plan_year"], adjustments)
         if issues:
             raise VcsError("INVALID_BLOCKS", issues)
         parents = [head] + ([ws["merge_head_id"]] if ws["merge_head_id"] else [])
-        cid = await _insert_commit(tx, repo["repo_id"], parents, blocks, message, user["account"])
+        cid = await _insert_commit(tx, repo["repo_id"], parents, blocks, message, user["account"], adjustments)
         await _move_branch(tx, repo["repo_id"], branch, head, cid, "merge" if len(parents) > 1 else "commit", user["account"])
         await _store_workspace(
-            tx, repo["repo_id"], user, base_commit_id=cid, blocks=blocks, merge_head_id=None, merge_label=None, conflicts=[]
+            tx,
+            repo["repo_id"],
+            user,
+            base_commit_id=cid,
+            blocks=blocks,
+            adjustments=adjustments,
+            merge_head_id=None,
+            merge_label=None,
+            conflicts=[],
         )
         return await _state(tx, repo, user)
 
@@ -402,12 +507,17 @@ async def aupdate(year: int, user: dict) -> dict:
         base = await _commit(tx, repo["repo_id"], ws["base_commit_id"])
         theirs = await _commit(tx, repo["repo_id"], head)
         merged, conflicts = core.three_way(base["blocks"], ws["blocks"] or [], theirs["blocks"])
+        merged_adj, adj_conflicts = core.three_way_adjustments(
+            base["adjustments"], ws.get("adjustments") or [], theirs["adjustments"]
+        )
+        conflicts = conflicts + adj_conflicts
         await _store_workspace(
             tx,
             repo["repo_id"],
             user,
             base_commit_id=head,
             blocks=merged,
+            adjustments=merged_adj,
             conflicts=conflicts,
             merge_label="更新" if conflicts else None,
         )
@@ -439,22 +549,34 @@ async def amerge(year: int, user: dict, source: str, can_approve: bool) -> dict:
             raise VcsError("ALREADY_UP_TO_DATE")
         theirs = await _commit(tx, repo["repo_id"], src)
         if core.is_ancestor(graph, head, src):
-            issues = await _issues(tx, theirs["blocks"], repo["plan_year"])
+            issues = await _issues(tx, theirs["blocks"], repo["plan_year"], theirs["adjustments"])
             if issues:
                 raise VcsError("INVALID_BLOCKS", issues)
             await _move_branch(tx, repo["repo_id"], branch, head, src, "merge-ff", user["account"])
-            await _store_workspace(tx, repo["repo_id"], user, base_commit_id=src, blocks=theirs["blocks"])
+            await _store_workspace(
+                tx,
+                repo["repo_id"],
+                user,
+                base_commit_id=src,
+                blocks=theirs["blocks"],
+                adjustments=theirs["adjustments"],
+            )
             state = await _state(tx, repo, user)
             state["fast_forward"] = True
             return state
         lca = core.merge_base(graph, created, head, src)
-        base_blocks = (await _commit(tx, repo["repo_id"], lca))["blocks"] if lca else []
-        merged, conflicts = core.three_way(base_blocks, base_commit["blocks"], theirs["blocks"])
+        lca_commit = await _commit(tx, repo["repo_id"], lca) if lca else {"blocks": [], "adjustments": []}
+        merged, conflicts = core.three_way(lca_commit["blocks"], base_commit["blocks"], theirs["blocks"])
+        merged_adj, adj_conflicts = core.three_way_adjustments(
+            lca_commit["adjustments"], base_commit["adjustments"], theirs["adjustments"]
+        )
+        conflicts = conflicts + adj_conflicts
         await _store_workspace(
             tx,
             repo["repo_id"],
             user,
             blocks=merged,
+            adjustments=merged_adj,
             merge_head_id=src,
             merge_label=source,
             conflicts=conflicts,
@@ -472,8 +594,9 @@ async def aresolve(year: int, user: dict, choices: dict[str, str]) -> dict:
         if not conflicts:
             raise VcsError("NO_CONFLICTS")
         blocks = core.apply_choices(ws["blocks"] or [], conflicts, choices)
+        adjustments = core.apply_adjust_choices(ws.get("adjustments") or [], conflicts, choices)
         label = ws["merge_label"]
-        fields: dict[str, Any] = {"blocks": blocks, "conflicts": []}
+        fields: dict[str, Any] = {"blocks": blocks, "adjustments": adjustments, "conflicts": []}
         if label == "更新":
             fields["merge_label"] = None
         await _store_workspace(tx, repo["repo_id"], user, **fields)
@@ -495,13 +618,18 @@ async def arevert(year: int, user: dict, commit_id: str) -> dict:
             raise VcsError("REVERT_ROOT")
         parent = await _commit(tx, repo["repo_id"], target["parents"][0])
         merged, conflicts = core.three_way(target["blocks"], base["blocks"], parent["blocks"])
+        merged_adj, adj_conflicts = core.three_way_adjustments(
+            target["adjustments"], base["adjustments"], parent["adjustments"]
+        )
+        conflicts = conflicts + adj_conflicts
         await _store_workspace(
             tx,
             repo["repo_id"],
             user,
             blocks=merged,
+            adjustments=merged_adj,
             conflicts=conflicts,
-            merge_label=f"revert:{commit_id[:8]}",
+            merge_label=f"revert:{int(commit_id)}",
         )
         return await _state(tx, repo, user)
 
@@ -626,14 +754,14 @@ async def alog(year: int) -> dict:
             """,
             {"r": repo["repo_id"]},
         )
-    graph = {r["commit_id"]: list(r["parents"] or []) for r in rows}
-    reachable: set[str] = set()
+    graph = {r["commit_id"]: [int(x) for x in (r["parents"] or [])] for r in rows}
+    reachable: set[int] = set()
     for ref in refs:
         reachable |= core.ancestors(graph, ref["commit_id"])
     commits = [
         {
             "commit_id": r["commit_id"],
-            "parents": list(r["parents"] or []),
+            "parents": [int(x) for x in (r["parents"] or [])],
             "message": r["message"],
             "author": r["author"],
             "created_at": r["created_at"].isoformat(),
@@ -656,10 +784,14 @@ async def acommit_detail(year: int, commit_id: str) -> dict:
         repo = await _repo(tx, year)
         c = await _commit(tx, repo["repo_id"], commit_id)
         parent_blocks: list[dict] = []
+        parent_adjustments: list[dict] = []
         if c["parents"]:
-            parent_blocks = (await _commit(tx, repo["repo_id"], c["parents"][0]))["blocks"]
-        c["issues"] = await _issues(tx, c["blocks"], repo["plan_year"])
+            parent = await _commit(tx, repo["repo_id"], c["parents"][0])
+            parent_blocks = parent["blocks"]
+            parent_adjustments = parent["adjustments"]
+        c["issues"] = await _issues(tx, c["blocks"], repo["plan_year"], c["adjustments"])
     c["changes"] = core.diff_blocks(parent_blocks, c["blocks"])
+    c["adjust_changes"] = core.diff_adjustments(parent_adjustments, c["adjustments"])
     return c
 
 
@@ -669,5 +801,10 @@ async def adiff(year: int, a: str, b: str) -> dict:
         ca = await _commit(tx, repo["repo_id"], a)
         cb = await _commit(tx, repo["repo_id"], b)
         for c in (ca, cb):
-            c["issues"] = await _issues(tx, c["blocks"], repo["plan_year"])
-    return {"a": ca, "b": cb, "changes": core.diff_blocks(ca["blocks"], cb["blocks"])}
+            c["issues"] = await _issues(tx, c["blocks"], repo["plan_year"], c["adjustments"])
+    return {
+        "a": ca,
+        "b": cb,
+        "changes": core.diff_blocks(ca["blocks"], cb["blocks"]),
+        "adjust_changes": core.diff_adjustments(ca["adjustments"], cb["adjustments"]),
+    }

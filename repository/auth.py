@@ -121,7 +121,7 @@ async def astore_refresh(user_id: str, jti: str, raw_token: str) -> None:
     await db_manager.aexecute(
         """
         INSERT INTO refresh_token (jti, user_id, token_hash, expires_at)
-        VALUES (CAST(:jti AS uuid), CAST(:user_id AS uuid), :token_hash, :expires_at)
+        VALUES (CAST(:jti AS uuid), :user_id, :token_hash, :expires_at)
         """,
         {
             "jti": jti,

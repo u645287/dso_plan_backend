@@ -8,6 +8,7 @@ from typing import Iterable, Optional
 from repository.periods import as_date, covered
 
 BLOCK_FIELDS = ("unit_id", "start", "end", "outage_mw", "note")
+ADJUST_FIELDS = ("name", "start", "end", "day_mw", "night_mw", "note")
 
 
 def _mw(value) -> Optional[float]:
@@ -16,16 +17,36 @@ def _mw(value) -> Optional[float]:
     return round(float(value), 2)
 
 
+def _unit_id(value):
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    if text.isdigit() and int(text) >= 1:
+        return int(text)
+    return text
+
+
 def normalize_block(b: dict) -> dict:
     """outage_mw 為空代表整台停機；有值代表只檢修部分容量。"""
     return {
         "block_id": str(b["block_id"]),
-        "unit_id": str(b["unit_id"]),
+        "unit_id": _unit_id(b["unit_id"]),
         "start": str(b["start"])[:10],
         "end": str(b["end"])[:10],
         "outage_mw": _mw(b.get("outage_mw")),
         "note": (b.get("note") or "").strip(),
     }
+
+
+def _hits_exempt(start: date, end: date, periods: list[dict]) -> bool:
+    for p in periods:
+        if not p.get("outage_exempt"):
+            continue
+        if as_date(p["effective_from"]) < end and (p.get("effective_to") is None or start < as_date(p["effective_to"])):
+            return True
+    return False
 
 
 def _min_capacity(start: date, end: date, periods: list[dict]) -> Optional[float]:
@@ -56,6 +77,7 @@ def validate_blocks(
     year: int,
     unit_periods: dict[str, list[dict]],
     exempt: frozenset[str] = frozenset(),
+    pending: frozenset[str] = frozenset(),
 ) -> list[dict]:
     """回傳違規清單：每筆含 block_id、code、message。風力、光電、儲能機組不排大修。"""
     issues: list[dict] = []
@@ -82,8 +104,10 @@ def validate_blocks(
         if b["unit_id"] not in unit_periods:
             issues.append({"block_id": bid, "code": "UNKNOWN_UNIT", "message": "機組不存在"})
             continue
-        if b["unit_id"] in exempt:
+        if b["unit_id"] in exempt or _hits_exempt(start, end, unit_periods[b["unit_id"]]):
             issues.append({"block_id": bid, "code": "EXEMPT_UNIT", "message": "風力、光電、儲能機組不排大修"})
+        if b["unit_id"] in pending:
+            issues.append({"block_id": bid, "code": "REVIEW_PENDING", "message": "待確認機組尚未開放排大修"})
         if not covered(start, end, unit_periods[b["unit_id"]]):
             issues.append(
                 {"block_id": bid, "code": "OUT_OF_PERIOD", "message": "方塊涵蓋了未上線或停用的日期"}
@@ -183,6 +207,8 @@ def three_way(base: Iterable[dict], ours: Iterable[dict], theirs: Iterable[dict]
 def apply_choices(blocks: Iterable[dict], conflicts: list[dict], choices: dict[str, str]) -> list[dict]:
     current = by_id(blocks)
     for c in conflicts:
+        if c.get("kind") not in ("block", "overlap"):
+            continue
         choice = choices.get(c["conflict_id"])
         if choice not in ("ours", "theirs"):
             raise ValueError("CONFLICT_UNRESOLVED")
@@ -196,6 +222,166 @@ def apply_choices(blocks: Iterable[dict], conflicts: list[dict], choices: dict[s
             drop = c["other_block_id"] if choice == "ours" else c["block_id"]
             current.pop(drop, None)
     return sorted_blocks(current.values())
+
+
+def _signed_mw(value) -> float:
+    if value is None or value == "":
+        return 0.0
+    return round(float(value), 2)
+
+
+def normalize_adjust(a: dict) -> dict:
+    return {
+        "adj_id": str(a["adj_id"]),
+        "name": (a.get("name") or "").strip(),
+        "start": str(a["start"])[:10],
+        "end": str(a["end"])[:10],
+        "day_mw": _signed_mw(a.get("day_mw")),
+        "night_mw": _signed_mw(a.get("night_mw")),
+        "note": (a.get("note") or "").strip(),
+    }
+
+
+def adjust_by_id(items: Iterable[dict]) -> dict[str, dict]:
+    return {a["adj_id"]: normalize_adjust(a) for a in items}
+
+
+def sorted_adjustments(items: Iterable[dict]) -> list[dict]:
+    return sorted((normalize_adjust(a) for a in items), key=lambda a: (a["name"], a["start"], a["adj_id"]))
+
+
+def same_adjustments(a: Iterable[dict], b: Iterable[dict]) -> bool:
+    return adjust_by_id(a) == adjust_by_id(b)
+
+
+def validate_adjustments(items: Iterable[dict], year: int) -> list[dict]:
+    """回傳違規清單：每筆含 adj_id、code、message。同一名稱的方塊不可重疊。"""
+    issues: list[dict] = []
+    ys, ye = date(year, 1, 1), date(year + 1, 1, 1)
+    per_name: dict[str, list[tuple[date, date, str]]] = {}
+    seen: set[str] = set()
+    for raw in items:
+        a = normalize_adjust(raw)
+        aid = a["adj_id"]
+        if aid in seen:
+            issues.append({"adj_id": aid, "code": "DUPLICATE_ID", "message": "調整項代碼重複"})
+            continue
+        seen.add(aid)
+        if not a["name"]:
+            issues.append({"adj_id": aid, "code": "NAME_REQUIRED", "message": "調整項名稱不可空白"})
+        try:
+            start, end = as_date(a["start"]), as_date(a["end"])
+        except ValueError:
+            issues.append({"adj_id": aid, "code": "BAD_DATE", "message": "日期格式錯誤"})
+            continue
+        if end <= start:
+            issues.append({"adj_id": aid, "code": "BAD_RANGE", "message": "迄日必須晚於起日"})
+            continue
+        if not (start < ye and ys < end):
+            issues.append({"adj_id": aid, "code": "NO_YEAR_DAY", "message": f"調整項至少要有一天落在 {year} 年"})
+        per_name.setdefault(a["name"], []).append((start, end, aid))
+    for spans in per_name.values():
+        spans.sort()
+        for (s1, e1, id1), (s2, e2, id2) in zip(spans, spans[1:]):
+            if s2 < e1:
+                for aid in (id1, id2):
+                    issues.append({"adj_id": aid, "code": "OVERLAP", "message": "同一名稱的調整項時間重疊"})
+    return issues
+
+
+def diff_adjustments(old: Iterable[dict], new: Iterable[dict]) -> list[dict]:
+    a, b = adjust_by_id(old), adjust_by_id(new)
+    out: list[dict] = []
+    for aid in sorted(set(a) | set(b), key=lambda k: ((b.get(k) or a.get(k))["name"], (b.get(k) or a.get(k))["start"])):
+        before, after = a.get(aid), b.get(aid)
+        if before == after:
+            continue
+        name = (after or before)["name"]
+        if before is None:
+            out.append({"kind": "add", "adj_id": aid, "name": name, "before": None, "after": after, "fields": []})
+        elif after is None:
+            out.append({"kind": "remove", "adj_id": aid, "name": name, "before": before, "after": None, "fields": []})
+        else:
+            fields = [f for f in ADJUST_FIELDS if before[f] != after[f]]
+            out.append({"kind": "modify", "adj_id": aid, "name": name, "before": before, "after": after, "fields": fields})
+    return out
+
+
+def three_way_adjustments(
+    base: Iterable[dict], ours: Iterable[dict], theirs: Iterable[dict]
+) -> tuple[list[dict], list[dict]]:
+    """以 base 為共同祖先合併調整項，回傳（合併結果, 衝突）。衝突時暫取 ours。"""
+    b, o, t = adjust_by_id(base), adjust_by_id(ours), adjust_by_id(theirs)
+    merged: dict[str, dict] = {}
+    side: dict[str, str] = {}
+    conflicts: list[dict] = []
+    for aid in sorted(set(b) | set(o) | set(t)):
+        vb, vo, vt = b.get(aid), o.get(aid), t.get(aid)
+        if vo == vt:
+            pick, who = vo, ("base" if vo == vb else "both")
+        elif vo == vb:
+            pick, who = vt, "theirs"
+        elif vt == vb:
+            pick, who = vo, "ours"
+        else:
+            conflicts.append(
+                {"conflict_id": f"adjust:{aid}", "kind": "adjust", "adj_id": aid, "base": vb, "ours": vo, "theirs": vt}
+            )
+            pick, who = vo, "ours"
+        if pick is not None:
+            merged[aid] = pick
+            side[aid] = who
+    conflicted = {c["adj_id"] for c in conflicts}
+    per_name: dict[str, list[dict]] = {}
+    for item in merged.values():
+        per_name.setdefault(item["name"], []).append(item)
+    for spans in per_name.values():
+        spans.sort(key=lambda x: x["start"])
+        for i, x in enumerate(spans):
+            for y in spans[i + 1 :]:
+                if y["start"] >= x["end"]:
+                    break
+                if x["adj_id"] in conflicted or y["adj_id"] in conflicted:
+                    continue
+                sx, sy = side[x["adj_id"]], side[y["adj_id"]]
+                if sx == "theirs" and sy != "theirs":
+                    mine, other = y, x
+                elif sy == "theirs" and sx != "theirs":
+                    mine, other = x, y
+                else:
+                    continue
+                conflicts.append(
+                    {
+                        "conflict_id": f"adjust_overlap:{mine['adj_id']}:{other['adj_id']}",
+                        "kind": "adjust_overlap",
+                        "adj_id": mine["adj_id"],
+                        "other_adj_id": other["adj_id"],
+                        "base": None,
+                        "ours": mine,
+                        "theirs": other,
+                    }
+                )
+    return sorted_adjustments(merged.values()), conflicts
+
+
+def apply_adjust_choices(items: Iterable[dict], conflicts: list[dict], choices: dict[str, str]) -> list[dict]:
+    current = adjust_by_id(items)
+    for c in conflicts:
+        if c.get("kind") not in ("adjust", "adjust_overlap"):
+            continue
+        choice = choices.get(c["conflict_id"])
+        if choice not in ("ours", "theirs"):
+            raise ValueError("CONFLICT_UNRESOLVED")
+        if c["kind"] == "adjust":
+            pick = c[choice]
+            if pick is None:
+                current.pop(c["adj_id"], None)
+            else:
+                current[c["adj_id"]] = normalize_adjust(pick)
+        else:
+            drop = c["other_adj_id"] if choice == "ours" else c["adj_id"]
+            current.pop(drop, None)
+    return sorted_adjustments(current.values())
 
 
 def ancestors(graph: dict[str, list[str]], start: str) -> set[str]:

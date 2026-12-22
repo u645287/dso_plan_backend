@@ -8,7 +8,7 @@ from typing import AsyncIterator, Optional
 
 from assistant.llm import ChatModel, gate
 from assistant.prompts import system_prompt
-from assistant.tools import ToolContext, allowed_tools, run_tool
+from assistant.tools import Tool, ToolContext, allowed_tools, run_tool
 from config import get_settings
 from logsetting.log_utils import log_error
 from repository import assistant as repo
@@ -18,6 +18,10 @@ from repository import home
 Event = tuple[str, dict]
 EMPTY_ANSWER = "抱歉，這次沒有產生回答，請換個說法再問一次。"
 NUDGE = "你剛才沒有呼叫任何工具就給出了資料。請先呼叫最合適的工具取得資料再回答；若真的沒有工具可查，就直接說查不到，不要編造。"
+FORM_NUDGE = "若對應工具會準備預設表單，請立刻呼叫該工具，只帶使用者已經說出的欄位，沒說的留空。不要追問細目，也不要在沒有工具結果時說已準備表單或請使用者前往填寫。"
+_HELPISH = re.compile(r"怎麼|如何|怎樣|要去哪|在哪裡|步驟|可以做什麼")
+_FORM_ASK = re.compile(r"新增|建立|加一?[座台個筆]")
+_FORM_CLAIM = re.compile(r"前往填寫|預設表單")
 
 _DIGITS = re.compile(r"\d")
 _FENCE = re.compile(r"```[a-zA-Z]*\n.*?```", re.S)
@@ -26,6 +30,26 @@ _MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 
 def _looks_ungrounded(content: str) -> bool:
     return "```" in content or bool(_DIGITS.search(content))
+
+
+def _needs_form_tool(
+    question: str,
+    content: str,
+    traces: list[dict],
+    proposals: list[dict],
+    tools: list[Tool],
+) -> bool:
+    if any(p.get("form_only") for p in proposals):
+        return False
+    draft_tools = [t for t in tools if t.form_draft]
+    if not draft_tools:
+        return False
+    if _FORM_CLAIM.search(content or ""):
+        return True
+    if _HELPISH.search(question) or not _FORM_ASK.search(question):
+        return False
+    called = {t["name"] for t in traces}
+    return any(t.name not in called and any(subject in question for subject in t.form_subjects) for t in draft_tools)
 
 
 def _clean(content: str, links: set[str]) -> str:
@@ -73,8 +97,10 @@ def _page_context(raw: Optional[dict]) -> dict:
     if isinstance(branch, str) and branch.strip():
         out["branch"] = branch.strip()[:64]
     unit_id = raw.get("unit_id")
-    if isinstance(unit_id, str) and len(unit_id) == 36:
+    if isinstance(unit_id, int) and unit_id >= 1:
         out["unit_id"] = unit_id
+    elif isinstance(unit_id, str) and unit_id.isdigit() and int(unit_id) >= 1:
+        out["unit_id"] = int(unit_id)
     return out
 
 
@@ -107,6 +133,7 @@ async def answer(
     final = ""
     rounds = 0
     nudged = False
+    nudged_form = False
     prompt_tokens = completion_tokens = 0
     error: str | None = None
 
@@ -131,6 +158,12 @@ async def answer(
                 content = "".join(parts)
                 if offer_tools and not calls:
                     calls = _inline_call(content, names)
+                if offer_tools and not calls and not nudged_form and _needs_form_tool(question, content, traces, proposals, tools):
+                    nudged_form = True
+                    yield "reset", {}
+                    yield "status", {"text": "準備表單中"}
+                    messages += [{"role": "assistant", "content": content}, {"role": "user", "content": FORM_NUDGE}]
+                    continue
                 if offer_tools and not calls and not traces and not nudged and _looks_ungrounded(content):
                     nudged = True
                     yield "reset", {}

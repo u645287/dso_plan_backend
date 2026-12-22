@@ -9,7 +9,7 @@ from database.manager import db_manager  # noqa: E402
 
 def main() -> None:
     db_manager.execute(
-        "ALTER TABLE unit ADD COLUMN IF NOT EXISTS secondary_fuel_id UUID REFERENCES fuel(fuel_id)"
+        "ALTER TABLE unit ADD COLUMN IF NOT EXISTS secondary_fuel_id BIGINT REFERENCES fuel(fuel_id)"
     )
     db_manager.execute(
         """

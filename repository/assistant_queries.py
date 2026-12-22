@@ -21,7 +21,7 @@ async def _repo_id(year: int) -> Optional[str]:
 
 
 async def aresolve_ref(year: int, ref: str) -> Optional[dict]:
-    """分支名、標籤名、完整 commit id 或至少 7 碼前綴 → commit（含方塊快照）。找不到回 None。"""
+    """分支名、標籤名或 commit 流水號 → commit（含方塊快照）。找不到回 None。"""
     repo_id = await _repo_id(year)
     if repo_id is None:
         raise ValueError("REPO_NOT_FOUND")
@@ -37,20 +37,17 @@ async def aresolve_ref(year: int, ref: str) -> Optional[dict]:
         {"r": repo_id, "n": ref},
     )
     if not rows:
-        prefix = ref.lower()
-        if len(prefix) < 7 or any(ch not in "0123456789abcdef-" for ch in prefix):
+        if not ref.isdigit() or int(ref) < 1:
             return None
         rows = await db_manager.aquery(
             """
             SELECT commit_id, snapshot, message, author, created_at, NULL AS ref_type, NULL AS ref_name
             FROM outage_commit
-            WHERE repo_id = :r AND commit_id::text LIKE :p
-            ORDER BY created_at DESC
-            LIMIT 2
+            WHERE repo_id = :r AND commit_id = :c
             """,
-            {"r": repo_id, "p": prefix + "%"},
+            {"r": repo_id, "c": int(ref)},
         )
-        if len(rows) != 1:
+        if not rows:
             return None
     row = rows[0]
     return {
@@ -61,6 +58,7 @@ async def aresolve_ref(year: int, ref: str) -> Optional[dict]:
         "author": row["author"],
         "created_at": _iso(row["created_at"]),
         "blocks": core.sorted_blocks((row["snapshot"] or {}).get("blocks") or []),
+        "adjustments": core.sorted_adjustments((row["snapshot"] or {}).get("adjustments") or []),
     }
 
 
@@ -68,14 +66,27 @@ async def aunit_catalog() -> dict[str, dict]:
     """unit_id → 機組、電廠、燃料名稱與生效期間（供方塊與差異換成可讀名稱）。"""
     units = await db_manager.aquery(
         """
-        SELECT u.unit_id, u.unit_code, u.unit_name, p.plant_name, f.fuel_name
+        SELECT u.unit_id, u.unit_code, u.unit_name, p.plant_name,
+               (
+                   SELECT f.fuel_name
+                   FROM unit_period up
+                   JOIN fuel f ON f.fuel_id = up.primary_fuel_id
+                   WHERE up.unit_id = u.unit_id
+                   ORDER BY up.effective_from DESC
+                   LIMIT 1
+               ) AS fuel_name
         FROM unit u
         JOIN plant p ON p.plant_id = u.plant_id
-        JOIN fuel f ON f.fuel_id = u.primary_fuel_id
         """
     )
     periods = await db_manager.aquery(
-        "SELECT unit_id, effective_from, effective_to, status, capacity_mw FROM unit_period ORDER BY effective_from"
+        """
+        SELECT up.unit_id, up.effective_from, up.effective_to, up.status, up.capacity_mw,
+               up.primary_fuel_id, up.secondary_fuel_id, f.fuel_name AS primary_fuel_name
+        FROM unit_period up
+        JOIN fuel f ON f.fuel_id = up.primary_fuel_id
+        ORDER BY up.effective_from
+        """
     )
     out = {u["unit_id"]: {**u, "periods": []} for u in units}
     for p in periods:
@@ -123,7 +134,7 @@ async def acommit_list(year: int, limit: int) -> list[dict]:
     return [
         {
             "commit_id": r["commit_id"],
-            "short_id": r["commit_id"][:8],
+            "short_id": str(r["commit_id"]),
             "message": r["message"],
             "author": r["author_name"] or r["author"],
             "created_at": _iso(r["created_at"]),
@@ -141,13 +152,13 @@ async def amy_workspace(year: int, user_id: str) -> Optional[dict]:
         raise ValueError("REPO_NOT_FOUND")
     rows = await db_manager.aquery(
         """
-        SELECT w.branch_name, w.base_commit_id, w.blocks, w.merge_head_id, w.conflicts, w.updated_at,
+        SELECT w.branch_name, w.base_commit_id, w.blocks, w.adjustments, w.merge_head_id, w.conflicts, w.updated_at,
                c.snapshot AS base_snapshot, c.message AS base_message,
                (SELECT commit_id FROM outage_ref f
                  WHERE f.repo_id = w.repo_id AND f.ref_type = 'branch' AND f.name = w.branch_name) AS head_commit_id
         FROM outage_workspace w
         JOIN outage_commit c ON c.commit_id = w.base_commit_id
-        WHERE w.repo_id = :r AND w.user_id = CAST(:u AS uuid)
+        WHERE w.repo_id = :r AND w.user_id = :u
         """,
         {"r": repo_id, "u": user_id},
     )
@@ -155,13 +166,16 @@ async def amy_workspace(year: int, user_id: str) -> Optional[dict]:
         return None
     w = rows[0]
     base_blocks = (w["base_snapshot"] or {}).get("blocks") or []
+    base_adjustments = (w["base_snapshot"] or {}).get("adjustments") or []
     blocks = w["blocks"] or []
+    adjustments = w.get("adjustments") or []
     return {
         "branch": w["branch_name"],
         "detached": w["branch_name"] is None,
         "base_message": w["base_message"],
         "block_count": len(blocks),
-        "changes": core.diff_blocks(base_blocks, blocks),
+        "adjust_count": len(adjustments),
+        "changes": core.diff_blocks(base_blocks, blocks) + core.diff_adjustments(base_adjustments, adjustments),
         "behind": w["head_commit_id"] is not None and w["head_commit_id"] != w["base_commit_id"],
         "merging": w["merge_head_id"] is not None,
         "conflict_count": len(w["conflicts"] or []),
@@ -176,9 +190,9 @@ async def aworkspace_draft(year: int, user_id: str) -> dict:
         raise ValueError("REPO_NOT_FOUND")
     rows = await db_manager.aquery(
         """
-        SELECT branch_name, base_commit_id::text AS base_commit_id, blocks, merge_head_id, conflicts, updated_at
+        SELECT branch_name, base_commit_id, blocks, adjustments, merge_head_id, conflicts, updated_at
         FROM outage_workspace
-        WHERE repo_id = :r AND user_id = CAST(:u AS uuid)
+        WHERE repo_id = :r AND user_id = :u
         """,
         {"r": repo_id, "u": user_id},
     )
@@ -189,13 +203,14 @@ async def aworkspace_draft(year: int, user_id: str) -> dict:
             "branch": w["branch_name"],
             "base_commit_id": w["base_commit_id"],
             "blocks": core.sorted_blocks(w["blocks"] or []),
+            "adjustments": core.sorted_adjustments(w.get("adjustments") or []),
             "merging": w["merge_head_id"] is not None,
             "conflict_count": len(w["conflicts"] or []),
             "version": _iso(w["updated_at"]),
         }
     head = await db_manager.aquery(
         """
-        SELECT c.commit_id::text AS commit_id, c.snapshot
+        SELECT c.commit_id, c.snapshot
         FROM outage_ref f JOIN outage_commit c ON c.commit_id = f.commit_id
         WHERE f.repo_id = :r AND f.ref_type = 'branch' AND f.name = 'main'
         """,
@@ -207,6 +222,7 @@ async def aworkspace_draft(year: int, user_id: str) -> dict:
         "branch": "main",
         "base_commit_id": snap["commit_id"],
         "blocks": core.sorted_blocks((snap["snapshot"] or {}).get("blocks") or []),
+        "adjustments": core.sorted_adjustments((snap["snapshot"] or {}).get("adjustments") or []),
         "merging": False,
         "conflict_count": 0,
         "version": None,

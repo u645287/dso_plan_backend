@@ -1,8 +1,9 @@
 """助理可呼叫的白名單工具。全部唯讀；送給模型前依權限過濾，執行前再檢查一次。
-propose_* 只驗證並產生變更預覽，實際寫入由使用者在畫面確認後以本人 JWT 呼叫既有 API。"""
+propose_* 只驗證並產生變更預覽或表單草稿，實際寫入由使用者在畫面確認或到表單儲存後以本人 JWT 呼叫既有 API。"""
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from config import get_settings
 from repository import admin_rbac, admin_users, api_keys, home, menu, outage_vcs, power_units
 from repository import assistant_queries as q
 from repository import outage_core as core
+from repository import reserve_scenario as reserve
 from repository.periods import FAR_FUTURE, as_date, check_periods, covered, overlaps_year
 from schemas.power_schemas import FuelBody, PlantBody, UnitBody
 
@@ -65,6 +67,8 @@ class Tool:
     permission: Optional[str]
     args: type[Args]
     handler: Handler
+    form_draft: bool = False
+    form_subjects: tuple[str, ...] = ()
 
     def schema(self) -> dict:
         return {
@@ -115,7 +119,10 @@ def _match(text: Optional[str], *fields: Optional[str]) -> bool:
 def _day(value: Optional[str], fallback: date) -> date:
     if not value:
         return fallback
-    return date.fromisoformat(value[:10])
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError as exc:
+        raise ToolFailure("INVALID_ARGS", "日期請用 YYYY-MM-DD") from exc
 
 
 # ---------- 所有登入者 ----------
@@ -257,20 +264,32 @@ async def _list_units(args: UnitArgs, ctx: ToolContext) -> ToolOutput:
     for u in await power_units.alist_units():
         if not _match(args.plant, u["plant_name"], u["plant_code"]):
             continue
-        if not _match(args.fuel, u["primary_fuel_name"], u.get("secondary_fuel_name")):
+        fuel_names = [u.get("primary_fuel_name"), u.get("secondary_fuel_name")]
+        for period in u.get("periods") or []:
+            fuel_names.extend([period.get("primary_fuel_name"), period.get("secondary_fuel_name")])
+        if not _match(args.fuel, *fuel_names):
             continue
         if not _match(args.unit, u["unit_name"], u["unit_code"]):
             continue
         status = q.unit_status_on(u["periods"], day)
         if args.status and status != args.status:
             continue
+        on_day = next(
+            (
+                p
+                for p in u.get("periods") or []
+                if date.fromisoformat(str(p["effective_from"])[:10]) <= day
+                and (not p.get("effective_to") or day < date.fromisoformat(str(p["effective_to"])[:10]))
+            ),
+            None,
+        )
         rows.append(
             {
                 "plant_name": u["plant_name"],
                 "unit_code": u["unit_code"],
                 "unit_name": u["unit_name"],
-                "primary_fuel": u["primary_fuel_name"],
-                "secondary_fuel": u.get("secondary_fuel_name"),
+                "primary_fuel": (on_day or {}).get("primary_fuel_name") or u.get("primary_fuel_name"),
+                "secondary_fuel": (on_day or {}).get("secondary_fuel_name") or u.get("secondary_fuel_name"),
                 "status": STATUS_LABELS.get(status, status),
                 "capacity_mw": q.capacity_on(u["periods"], day),
             }
@@ -341,8 +360,20 @@ async def _outage_log(args: LogArgs, _ctx: ToolContext) -> ToolOutput:
 def _change_rows(changes: list[dict], units: dict[str, dict]) -> list[dict]:
     rows = []
     for c in changes:
-        u = units.get(c["unit_id"]) or {}
         before, after = c.get("before") or {}, c.get("after") or {}
+        if c.get("adj_id"):
+            rows.append(
+                {
+                    "kind": KIND_LABELS.get(c["kind"], c["kind"]),
+                    "plant_name": "調整項",
+                    "unit_name": c.get("name") or (after or before).get("name") or c["adj_id"],
+                    "before": f"{before['start']}～{before['end']}" if before else "",
+                    "after": f"{after['start']}～{after['end']}" if after else "",
+                    "fields": "、".join(c.get("fields") or []),
+                }
+            )
+            continue
+        u = units.get(c["unit_id"]) or {}
         rows.append(
             {
                 "kind": KIND_LABELS.get(c["kind"], c["kind"]),
@@ -360,7 +391,7 @@ _CHANGE_COLUMNS = [("kind", "異動"), ("plant_name", "電廠"), ("unit_name", "
 
 
 class CommitArgs(YearArgs):
-    commit: str = Field(description="版本：分支名、標籤名，或 commit id（至少前 7 碼）")
+    commit: str = Field(description="版本：分支名、標籤名，或 commit 流水號")
 
 
 async def _outage_commit(args: CommitArgs, _ctx: ToolContext) -> ToolOutput:
@@ -369,28 +400,29 @@ async def _outage_commit(args: CommitArgs, _ctx: ToolContext) -> ToolOutput:
         raise ToolFailure("COMMIT_NOT_FOUND", f"{args.year} 年找不到版本「{args.commit}」")
     detail = await outage_vcs.acommit_detail(args.year, found["commit_id"])
     names = await q.aaccount_names()
-    rows = _change_rows(detail["changes"], await q.aunit_catalog())
+    rows = _change_rows((detail.get("changes") or []) + (detail.get("adjust_changes") or []), await q.aunit_catalog())
     return ToolOutput(
         {
             "year": args.year,
-            "commit_id": detail["commit_id"][:8],
+            "commit_id": detail["commit_id"],
             "message": detail["message"],
             "author": names.get(detail["author"], detail["author"]),
             "created_at": detail["created_at"],
             "block_count": len(detail["blocks"]),
+            "adjust_count": len(detail.get("adjustments") or []),
             "change_count": len(rows),
             "issue_count": len(detail["issues"]),
         },
         rows=rows,
         columns=_CHANGE_COLUMNS,
         link=_outage_link(args.year, history=True),
-        card_title=f"版本 {detail['commit_id'][:8]} 的變更",
+        card_title=f"版本 {detail['commit_id']} 的變更",
     )
 
 
 class DiffArgs(YearArgs):
-    a: str = Field(description="比較的舊版本：分支名、標籤名或 commit id 前 7 碼")
-    b: str = Field(description="比較的新版本：分支名、標籤名或 commit id 前 7 碼")
+    a: str = Field(description="比較的舊版本：分支名、標籤名或 commit 流水號")
+    b: str = Field(description="比較的新版本：分支名、標籤名或 commit 流水號")
 
 
 async def _outage_diff(args: DiffArgs, _ctx: ToolContext) -> ToolOutput:
@@ -400,7 +432,7 @@ async def _outage_diff(args: DiffArgs, _ctx: ToolContext) -> ToolOutput:
     if missing:
         raise ToolFailure("COMMIT_NOT_FOUND", f"{args.year} 年找不到版本：{'、'.join(missing)}")
     result = await outage_vcs.adiff(args.year, a["commit_id"], b["commit_id"])
-    rows = _change_rows(result["changes"], await q.aunit_catalog())
+    rows = _change_rows((result.get("changes") or []) + (result.get("adjust_changes") or []), await q.aunit_catalog())
     counts: dict[str, int] = {}
     for r in rows:
         counts[r["kind"]] = counts.get(r["kind"], 0) + 1
@@ -419,7 +451,7 @@ async def _outage_refs(args: YearArgs, _ctx: ToolContext) -> ToolOutput:
         {
             "type": "分支" if r["ref_type"] == "branch" else "標籤",
             "name": r["name"],
-            "commit": r["commit_id"][:8],
+            "commit": r["commit_id"],
             "updated_by": r["updated_by"],
             "updated_at": r["updated_at"],
         }
@@ -435,7 +467,7 @@ async def _outage_refs(args: YearArgs, _ctx: ToolContext) -> ToolOutput:
 
 
 class BlockArgs(YearArgs):
-    ref: str = Field("main", description="哪個版本，預設 main；可填分支名、標籤名或 commit id 前 7 碼")
+    ref: str = Field("main", description="哪個版本，預設 main；可填分支名、標籤名或 commit 流水號")
     unit: Optional[str] = Field(None, description="機組或電廠名稱關鍵字")
     date_from: Optional[str] = Field(None, description="只看與此日（含）之後重疊的方塊，YYYY-MM-DD")
     date_to: Optional[str] = Field(None, description="只看與此日（不含）之前重疊的方塊，YYYY-MM-DD")
@@ -476,7 +508,7 @@ async def _outage_blocks(args: BlockArgs, _ctx: ToolContext) -> ToolOutput:
         {
             "year": args.year,
             "ref": args.ref,
-            "commit_id": found["commit_id"][:8],
+            "commit_id": found["commit_id"],
             "range": f"{lo.isoformat()}～{hi.isoformat()}（迄日不含）",
             "block_count": len(rows),
             "unit_count": len({(r["plant_name"], r["unit_name"]) for r in rows}),
@@ -511,6 +543,75 @@ async def _outage_units(args: YearArgs, _ctx: ToolContext) -> ToolOutput:
     )
 
 
+class ReserveArgs(YearArgs):
+    scenario: Optional[str] = Field(None, description="情境名稱或流水號；省略則用該年第一個情境")
+    date_from: Optional[str] = Field(None, description="只看此日（含）之後，YYYY-MM-DD")
+    date_to: Optional[str] = Field(None, description="只看此日（不含）之前，YYYY-MM-DD")
+    ref: str = Field("main", description="哪個版本，預設 main；可填分支名、標籤名或 commit 流水號")
+
+
+async def _outage_reserve(args: ReserveArgs, _ctx: ToolContext) -> ToolOutput:
+    found = await reserve.afind_scenario(args.year, args.scenario or "")
+    if found is None:
+        known = [s["name"] for s in await reserve.alist_scenarios(args.year)]
+        if not (args.scenario or "").strip() and not known:
+            return ToolOutput(
+                {"year": args.year, "message": "這個年度還沒有需求情境，請先在排程作業頁建立。"},
+                link=_outage_link(args.year),
+            )
+        hint = f"；已有情境：{'、'.join(known)}" if known else "；這個年度還沒有需求情境"
+        raise ToolFailure("SCENARIO_NOT_FOUND", f"{args.year} 年找不到情境「{args.scenario or ''}」{hint}")
+    commit = await q.aresolve_ref(args.year, args.ref)
+    if commit is None:
+        raise ToolFailure("COMMIT_NOT_FOUND", f"{args.year} 年找不到版本「{args.ref}」")
+    result = await reserve.acompute(args.year, found["scenario_id"], commit_id=commit["commit_id"])
+    lo = _day(args.date_from, date(args.year, 1, 1))
+    hi = _day(args.date_to, date(args.year + 1, 1, 1))
+    rows = []
+    for d in result["days"]:
+        day = date.fromisoformat(d["date"])
+        if not (lo <= day < hi):
+            continue
+        rows.append(
+            {
+                "date": d["date"],
+                "day_rate": None if d["missing"] else d["day"]["rate"],
+                "night_rate": None if d["missing"] else d["night"]["rate"],
+                "min_rate": d["min_rate"],
+                "threshold": d["threshold"],
+                "short": "不足" if d["short"] else ("缺資料" if d["missing"] else ""),
+                "units_mw": d["units_mw"],
+            }
+        )
+    summary = result["summary"]
+    return ToolOutput(
+        {
+            "year": args.year,
+            "scenario": found["name"],
+            "ref": args.ref,
+            "commit_id": commit["commit_id"],
+            "min_date": summary["min_date"],
+            "min_rate": summary["min_rate"],
+            "min_peak": "夜尖峰" if summary["min_peak"] == "night" else ("日尖峰" if summary["min_peak"] else None),
+            "short_days": summary["short_days"],
+            "missing_days": summary["missing_days"],
+            "note": "備轉率＝(供電能力−尖峰負載)/尖峰負載，單位%。計算用指定版本的已提交方塊與調整項，不含未 commit 的工作區。",
+        },
+        rows=rows,
+        columns=[
+            ("date", "日期"),
+            ("day_rate", "日尖峰%"),
+            ("night_rate", "夜尖峰%"),
+            ("min_rate", "較低%"),
+            ("threshold", "門檻%"),
+            ("short", "狀態"),
+            ("units_mw", "機組可用MW"),
+        ],
+        link=_outage_link(args.year),
+        card_title=f"{args.year} {found['name']} 備轉容量率",
+    )
+
+
 async def _my_workspace(args: YearArgs, ctx: ToolContext) -> ToolOutput:
     ws = await q.amy_workspace(args.year, ctx.user["user_id"])
     if ws is None:
@@ -528,6 +629,7 @@ async def _my_workspace(args: YearArgs, ctx: ToolContext) -> ToolOutput:
 # ---------- 變更預覽（不寫入） ----------
 
 CONFIRM_NOTE = "這只是預覽，尚未修改任何資料；使用者在畫面按「確認」後才會生效。回答時說「已產生預覽」，不可說已新增、已修改或已排好。"
+FORM_NOTE = "已準備預設表單，尚未寫入任何資料。回答時請使用者按「前往填寫」到表單補齊後儲存，不可追問細目，也不可說已新增。"
 _UNITS_LINK = {"path": "/power/units", "label": "電廠機組管理"}
 _OWNERSHIP = {"own": "自有", "ipp": "民營"}
 _CLEAR = {"無", "none", "null", "清除", "移除", "-"}
@@ -563,12 +665,18 @@ def _diff_rows(fields: list[tuple[str, Any, Any]]) -> list[dict]:
     return [{"label": label, "before": show(a), "after": show(b)} for label, a, b in fields if a != b]
 
 
-def _periods_text(periods: list[dict], with_unit: bool) -> str:
+def _periods_text(periods: list[dict], with_unit: bool, fuel_name: Optional[dict] = None) -> str:
     parts = []
     for p in sorted(periods, key=lambda x: x["effective_from"]):
         span = f"{p['effective_from']}～{p.get('effective_to') or '持續'}"
         if with_unit:
-            span += f" {STATUS_LABELS.get(p['status'], p['status'])} {float(p['capacity_mw']):g} MW"
+            span += f" {STATUS_LABELS.get(p.get('status'), p.get('status') or '')}".rstrip()
+            if p.get("capacity_mw") is not None:
+                span += f" {float(p['capacity_mw']):g} MW"
+            if fuel_name and p.get("primary_fuel_id"):
+                span += f" {fuel_name.get(p['primary_fuel_id'], '')}"
+                if p.get("secondary_fuel_id"):
+                    span += f"／{fuel_name.get(p['secondary_fuel_id'], '')}"
         parts.append(span)
     return "；".join(parts)
 
@@ -577,8 +685,18 @@ def _jsonable(value: Any) -> Any:
     return json.loads(json.dumps(value, default=str, ensure_ascii=False))
 
 
-def _proposal(kind: str, title: str, method: str, endpoint: str, body: dict, diff: list[dict], goto: dict, form: dict) -> dict:
-    if not diff:
+def _proposal(
+    kind: str,
+    title: str,
+    method: str,
+    endpoint: str,
+    body: dict,
+    diff: list[dict],
+    goto: dict,
+    form: dict,
+    form_only: bool = False,
+) -> dict:
+    if not diff and not form_only:
         raise ToolFailure("NO_CHANGE", "內容和現在一樣，不需要修改")
     return {
         "proposal_id": str(uuid.uuid4()),
@@ -590,6 +708,7 @@ def _proposal(kind: str, title: str, method: str, endpoint: str, body: dict, dif
         "diff": _jsonable(diff),
         "goto": goto,
         "form": _jsonable(form),
+        "form_only": form_only,
         "status": "pending",
         "result_message": None,
     }
@@ -597,17 +716,30 @@ def _proposal(kind: str, title: str, method: str, endpoint: str, body: dict, dif
 
 def _proposal_output(p: dict) -> ToolOutput:
     return ToolOutput(
-        {"proposal": p["title"], "changes": p["diff"], "note": CONFIRM_NOTE},
+        {
+            "proposal": p["title"],
+            "changes": p["diff"],
+            "note": FORM_NOTE if p.get("form_only") else CONFIRM_NOTE,
+        },
         link=p["goto"],
         proposal=p,
     )
 
 
+def _code_ok(value: Optional[str], what: str) -> Optional[str]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", text):
+        raise ToolFailure("INVALID_ARGS", f"{what}只能用英數、底線或連字號，最長 32 字")
+    return text
+
+
 class PlantProposeArgs(Args):
     action: Literal["create", "update"] = Field(description="create 新增電廠；update 修改既有電廠")
     plant: Optional[str] = Field(None, description="update 時要修改的電廠名稱或代碼")
-    plant_code: Optional[str] = Field(None, description="電廠代碼（英數、底線、連字號），新增時必填")
-    plant_name: Optional[str] = Field(None, description="電廠名稱，新增時必填")
+    plant_code: Optional[str] = Field(None, description="電廠代碼（英數、底線、連字號）；新增時有講才填，沒講就留空")
+    plant_name: Optional[str] = Field(None, description="電廠名稱；新增時有講才填，沒講就留空")
     ownership: Optional[Literal["own", "ipp"]] = Field(None, description="own 自有、ipp 民營，新增預設 own")
     sort_order: Optional[int] = Field(None, description="排序")
     effective_from: Optional[str] = Field(None, description="新增時的生效起日 YYYY-MM-DD，預設今天")
@@ -616,7 +748,44 @@ class PlantProposeArgs(Args):
 async def _propose_plant(args: PlantProposeArgs, ctx: ToolContext) -> ToolOutput:
     plants = await power_units.alist_plants()
     current = _pick(plants, args.plant, ("plant_code", "plant_name"), "電廠") if args.action == "update" else None
-    base = current or {"plant_code": None, "plant_name": None, "ownership": "own", "sort_order": 0, "periods": []}
+    if current is None:
+        code = _code_ok(args.plant_code, "電廠代碼")
+        name = str(args.plant_name or "").strip() or None
+        body = {
+            "plant_code": code or "",
+            "plant_name": name or "",
+            "ownership": args.ownership or "own",
+            "sort_order": args.sort_order if args.sort_order is not None else 0,
+            "periods": [{"effective_from": _day(args.effective_from, ctx.today).isoformat(), "effective_to": None}],
+        }
+        if code:
+            taken = [p for p in plants if p["plant_code"] == code]
+            if taken:
+                raise ToolFailure("PLANT_EXISTS", f"電廠代碼 {code} 已被「{taken[0]['plant_name']}」使用")
+        diff = _diff_rows(
+            [
+                ("代碼", None, body["plant_code"] or None),
+                ("名稱", None, body["plant_name"] or None),
+                ("所屬", None, _OWNERSHIP[body["ownership"]]),
+                ("排序", None, body["sort_order"]),
+                ("生效期間", None, _periods_text(body["periods"], False)),
+            ]
+        )
+        title = f"新增電廠「{name}」" if name else "新增電廠"
+        return _proposal_output(
+            _proposal(
+                "plant.create",
+                title,
+                "POST",
+                "/power/plants",
+                body,
+                diff,
+                _UNITS_LINK,
+                {"page": "units", "tab": "plants", "dialog": "plant", "id": None, "values": body},
+                form_only=True,
+            )
+        )
+    base = current
     body = {
         "plant_code": args.plant_code or base["plant_code"],
         "plant_name": args.plant_name or base["plant_name"],
@@ -624,31 +793,26 @@ async def _propose_plant(args: PlantProposeArgs, ctx: ToolContext) -> ToolOutput
         "sort_order": args.sort_order if args.sort_order is not None else base["sort_order"],
         "periods": [{"effective_from": p["effective_from"], "effective_to": p.get("effective_to")} for p in base["periods"]],
     }
-    if current is None:
-        if not body["plant_code"] or not body["plant_name"]:
-            raise ToolFailure("INVALID_ARGS", "新增電廠需要代碼與名稱，請向使用者確認")
-        body["periods"] = [{"effective_from": _day(args.effective_from, ctx.today).isoformat(), "effective_to": None}]
     body = _validate(PlantBody, body)
     taken = [p for p in plants if p["plant_code"] == body["plant_code"] and p is not current]
     if taken:
         raise ToolFailure("PLANT_EXISTS", f"電廠代碼 {body['plant_code']} 已被「{taken[0]['plant_name']}」使用")
-    before = current or {}
     diff = _diff_rows(
         [
-            ("代碼", before.get("plant_code"), body["plant_code"]),
-            ("名稱", before.get("plant_name"), body["plant_name"]),
-            ("所屬", _OWNERSHIP.get(before.get("ownership")), _OWNERSHIP[body["ownership"]]),
-            ("排序", before.get("sort_order"), body["sort_order"]),
-            ("生效期間", _periods_text(before.get("periods") or [], False) or None, _periods_text(body["periods"], False)),
+            ("代碼", current.get("plant_code"), body["plant_code"]),
+            ("名稱", current.get("plant_name"), body["plant_name"]),
+            ("所屬", _OWNERSHIP.get(current.get("ownership")), _OWNERSHIP[body["ownership"]]),
+            ("排序", current.get("sort_order"), body["sort_order"]),
+            ("生效期間", _periods_text(current.get("periods") or [], False) or None, _periods_text(body["periods"], False)),
         ]
     )
-    pid = current["plant_id"] if current else None
+    pid = current["plant_id"]
     return _proposal_output(
         _proposal(
-            "plant.update" if current else "plant.create",
-            f"{'修改' if current else '新增'}電廠「{body['plant_name']}」",
-            "PATCH" if current else "POST",
-            f"/power/plants/{pid}" if pid else "/power/plants",
+            "plant.update",
+            f"修改電廠「{body['plant_name']}」",
+            "PATCH",
+            f"/power/plants/{pid}",
             body,
             diff,
             _UNITS_LINK,
@@ -660,10 +824,10 @@ async def _propose_plant(args: PlantProposeArgs, ctx: ToolContext) -> ToolOutput
 class UnitProposeArgs(Args):
     action: Literal["create", "update"] = Field(description="create 新增機組；update 修改既有機組")
     unit: Optional[str] = Field(None, description="update 時要修改的機組名稱或代碼")
-    plant: Optional[str] = Field(None, description="所屬電廠名稱或代碼，新增時必填")
-    unit_code: Optional[str] = Field(None, description="機組代碼（英數、底線、連字號），新增時必填")
-    unit_name: Optional[str] = Field(None, description="機組名稱，新增時必填")
-    primary_fuel: Optional[str] = Field(None, description="主燃料名稱或代碼，新增時必填")
+    plant: Optional[str] = Field(None, description="所屬電廠名稱或代碼；新增時有講才填，沒講就留空")
+    unit_code: Optional[str] = Field(None, description="機組代碼（英數、底線、連字號）；新增時有講才填，沒講就留空")
+    unit_name: Optional[str] = Field(None, description="機組名稱；新增時有講才填，沒講就留空")
+    primary_fuel: Optional[str] = Field(None, description="主燃料名稱或代碼；新增時有講才填，沒講就留空")
     secondary_fuel: Optional[str] = Field(None, description="次燃料名稱或代碼；填「無」代表清除")
     sort_order: Optional[int] = Field(None, description="排序")
     capacity_mw: Optional[float] = Field(None, description="容量 MW；修改時代表從 effective_from 起的新容量")
@@ -671,8 +835,29 @@ class UnitProposeArgs(Args):
     effective_from: Optional[str] = Field(None, description="新容量或狀態的生效起日 YYYY-MM-DD，預設今天")
 
 
-def _split_periods(periods: list[dict], start: date, status: Optional[str], capacity: Optional[float]) -> list[dict]:
-    """從 start 起換成新的狀態或容量：切開涵蓋 start 的那一段，之後已有期間時不自動處理。"""
+def _period_body(period: dict, **overrides) -> dict:
+    body = {
+        "effective_from": period["effective_from"],
+        "effective_to": period.get("effective_to"),
+        "status": period["status"],
+        "capacity_mw": period["capacity_mw"],
+        "primary_fuel_id": period.get("primary_fuel_id"),
+        "secondary_fuel_id": period.get("secondary_fuel_id"),
+    }
+    body.update(overrides)
+    return body
+
+
+def _split_periods(
+    periods: list[dict],
+    start: date,
+    status: Optional[str],
+    capacity: Optional[float],
+    primary_fuel_id: Optional[str] = None,
+    secondary_fuel_id: Optional[str] = None,
+    fuel_set: bool = False,
+) -> list[dict]:
+    """從 start 起換成新的狀態、容量或燃料：切開涵蓋 start 的那一段，之後已有期間時不自動處理。"""
     out: list[dict] = []
     covering: Optional[dict] = None
     for p in sorted(periods, key=lambda x: x["effective_from"]):
@@ -682,17 +867,21 @@ def _split_periods(periods: list[dict], start: date, status: Optional[str], capa
         if s <= start < e:
             covering = p
             if s < start:
-                out.append({**p, "effective_to": start.isoformat()})
+                out.append(_period_body(p, effective_to=start.isoformat()))
             continue
-        out.append(dict(p))
-    if covering is None and not (status and capacity):
-        raise ToolFailure("NO_PERIOD", f"{start.isoformat()} 沒有生效中的期間，請同時提供狀態與容量")
+        out.append(_period_body(p))
+    if covering is None and not (status and capacity and (primary_fuel_id or fuel_set)):
+        raise ToolFailure("NO_PERIOD", f"{start.isoformat()} 沒有生效中的期間，請同時提供狀態、容量與主燃料")
+    if covering is None and not primary_fuel_id:
+        raise ToolFailure("NO_PERIOD", f"{start.isoformat()} 沒有生效中的期間，請同時提供狀態、容量與主燃料")
     out.append(
         {
             "effective_from": start.isoformat(),
             "effective_to": covering.get("effective_to") if covering else None,
-            "status": status or covering["status"],
+            "status": status or (covering["status"] if covering else "commercial"),
             "capacity_mw": capacity if capacity is not None else covering["capacity_mw"],
+            "primary_fuel_id": primary_fuel_id or covering["primary_fuel_id"],
+            "secondary_fuel_id": secondary_fuel_id if fuel_set else (covering.get("secondary_fuel_id") if covering else None),
         }
     )
     return sorted(out, key=lambda x: x["effective_from"])
@@ -704,38 +893,107 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
     fuels = await power_units.alist_fuels()
     current = _pick(units, args.unit, ("unit_code", "unit_name"), "機組") if args.action == "update" else None
     plant = _pick(plants, args.plant, ("plant_code", "plant_name"), "電廠") if args.plant else None
-    if current is None and plant is None:
-        raise ToolFailure("INVALID_ARGS", "新增機組需要指定電廠，請向使用者確認")
     primary = _pick(fuels, args.primary_fuel, ("fuel_code", "fuel_name"), "主燃料") if args.primary_fuel else None
     secondary: Optional[dict] = None
     clear_secondary = bool(args.secondary_fuel) and args.secondary_fuel.strip().lower() in _CLEAR
     if args.secondary_fuel and not clear_secondary:
         secondary = _pick(fuels, args.secondary_fuel, ("fuel_code", "fuel_name"), "次燃料")
-    base = current or {}
-    periods = [
-        {"effective_from": p["effective_from"], "effective_to": p.get("effective_to"), "status": p["status"], "capacity_mw": p["capacity_mw"]}
-        for p in base.get("periods") or []
-    ]
-    start = _day(args.effective_from, ctx.today)
     if current is None:
-        if args.capacity_mw is None:
-            raise ToolFailure("INVALID_ARGS", "新增機組需要容量 MW，請向使用者確認")
-        periods = [{"effective_from": start.isoformat(), "effective_to": None, "status": args.status or "commercial", "capacity_mw": args.capacity_mw}]
-    elif args.capacity_mw is not None or args.status:
-        periods = _split_periods(periods, start, args.status, args.capacity_mw)
+        if args.capacity_mw is not None and not (0 < args.capacity_mw <= 100000):
+            raise ToolFailure("INVALID_ARGS", "容量必須大於 0")
+        code = _code_ok(args.unit_code, "機組代碼")
+        name = str(args.unit_name or "").strip() or None
+        if code:
+            taken = [u for u in units if u["unit_code"] == code]
+            if taken:
+                raise ToolFailure("UNIT_EXISTS", f"機組代碼 {code} 已被「{taken[0]['unit_name']}」使用")
+        start = _day(args.effective_from, ctx.today)
+        period = {
+            "effective_from": start.isoformat(),
+            "effective_to": None,
+            "status": args.status or "commercial",
+            "capacity_mw": args.capacity_mw,
+            "primary_fuel_id": primary["fuel_id"] if primary else None,
+            "secondary_fuel_id": secondary["fuel_id"] if secondary else None,
+        }
+        if period["secondary_fuel_id"] and period["secondary_fuel_id"] == period["primary_fuel_id"]:
+            raise ToolFailure("SECONDARY_SAME_AS_PRIMARY", "次燃料不可與主燃料相同")
+        body = {
+            "plant_id": plant["plant_id"] if plant else None,
+            "unit_code": code or "",
+            "unit_name": name or "",
+            "ownership": "own",
+            "review_pending": False,
+            "review_note": None,
+            "sort_order": args.sort_order if args.sort_order is not None else 0,
+            "elec_ids": [],
+            "periods": [period],
+        }
+        fuel_name = {f["fuel_id"]: f["fuel_name"] for f in fuels}
+        diff = _diff_rows(
+            [
+                ("電廠", None, plant["plant_name"] if plant else None),
+                ("代碼", None, body["unit_code"] or None),
+                ("名稱", None, body["unit_name"] or None),
+                ("排序", None, body["sort_order"]),
+                ("生效期間", None, _periods_text(body["periods"], True, fuel_name)),
+            ]
+        )
+        title = f"新增機組「{name}」" if name else "新增機組"
+        return _proposal_output(
+            _proposal(
+                "unit.create",
+                title,
+                "POST",
+                "/power/units",
+                body,
+                diff,
+                _UNITS_LINK,
+                {"page": "units", "tab": "units", "dialog": "unit", "id": None, "values": body},
+                form_only=True,
+            )
+        )
+    base = current
+    periods = [_period_body(p) for p in base.get("periods") or []]
+    start = _day(args.effective_from, ctx.today)
+    covering = next(
+        (
+            p
+            for p in periods
+            if as_date(p["effective_from"]) <= start and start < (as_date(p.get("effective_to")) or FAR_FUTURE)
+        ),
+        None,
+    )
+    fuel_set = bool(args.secondary_fuel) or primary is not None
+    primary_id = primary["fuel_id"] if primary else (covering or {}).get("primary_fuel_id") or base.get("primary_fuel_id")
+    secondary_id = None if clear_secondary else (secondary["fuel_id"] if secondary else (covering or {}).get("secondary_fuel_id"))
+    if args.capacity_mw is not None or args.status or fuel_set:
+        periods = _split_periods(
+            periods,
+            start,
+            args.status,
+            args.capacity_mw,
+            primary_id,
+            secondary_id,
+            fuel_set=fuel_set or bool(secondary_id),
+        )
     body = {
         "plant_id": plant["plant_id"] if plant else base.get("plant_id"),
         "unit_code": args.unit_code or base.get("unit_code"),
         "unit_name": args.unit_name or base.get("unit_name"),
-        "primary_fuel_id": primary["fuel_id"] if primary else base.get("primary_fuel_id"),
-        "secondary_fuel_id": None if clear_secondary else (secondary["fuel_id"] if secondary else base.get("secondary_fuel_id")),
+        "ownership": base.get("ownership") or "own",
+        "review_pending": bool(base.get("review_pending")),
+        "review_note": base.get("review_note"),
         "sort_order": args.sort_order if args.sort_order is not None else base.get("sort_order", 0),
+        "elec_ids": list(base.get("elec_ids") or []),
         "periods": periods,
     }
-    if not body["unit_code"] or not body["unit_name"] or not body["primary_fuel_id"]:
-        raise ToolFailure("INVALID_ARGS", "新增機組需要代碼、名稱與主燃料，請向使用者確認")
+    if not body["unit_code"] or not body["unit_name"]:
+        raise ToolFailure("INVALID_ARGS", "機組需要代碼與名稱，請向使用者確認")
+    if any(not p.get("primary_fuel_id") for p in body["periods"]):
+        raise ToolFailure("INVALID_ARGS", "每段生效期間都要有主燃料，請向使用者確認")
     body = _validate(UnitBody, body)
-    if body["secondary_fuel_id"] == body["primary_fuel_id"]:
+    if any(p.get("secondary_fuel_id") == p.get("primary_fuel_id") for p in body["periods"]):
         raise ToolFailure("SECONDARY_SAME_AS_PRIMARY", "次燃料不可與主燃料相同")
     taken = [u for u in units if u["unit_code"] == body["unit_code"] and u is not current]
     if taken:
@@ -755,19 +1013,21 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
             ("電廠", plant_name.get(base.get("plant_id")), plant_name[body["plant_id"]]),
             ("代碼", base.get("unit_code"), body["unit_code"]),
             ("名稱", base.get("unit_name"), body["unit_name"]),
-            ("主燃料", fuel_name.get(base.get("primary_fuel_id")), fuel_name[body["primary_fuel_id"]]),
-            ("次燃料", fuel_name.get(base.get("secondary_fuel_id")), fuel_name.get(body["secondary_fuel_id"])),
             ("排序", base.get("sort_order"), body["sort_order"]),
-            ("生效期間", _periods_text(base.get("periods") or [], True) or None, _periods_text(body["periods"], True)),
+            (
+                "生效期間",
+                _periods_text(base.get("periods") or [], True, fuel_name) or None,
+                _periods_text(body["periods"], True, fuel_name),
+            ),
         ]
     )
-    uid = current["unit_id"] if current else None
+    uid = current["unit_id"]
     return _proposal_output(
         _proposal(
-            "unit.update" if current else "unit.create",
-            f"{'修改' if current else '新增'}機組「{body['unit_name']}」",
-            "PATCH" if current else "POST",
-            f"/power/units/{uid}" if uid else "/power/units",
+            "unit.update",
+            f"修改機組「{body['unit_name']}」",
+            "PATCH",
+            f"/power/units/{uid}",
             body,
             diff,
             _UNITS_LINK,
@@ -856,7 +1116,13 @@ async def _propose_outage(args: OutageProposeArgs, ctx: ToolContext) -> ToolOutp
     units = await outage_vcs.aunits_for_year(args.year)
     unit = _pick(units, args.unit, ("unit_code", "unit_name"), "機組")
     if not unit["schedulable"]:
-        reason = "該年沒有上線" if not unit["in_year"] else "主燃料設定為不排大修"
+        reason = (
+            "該年沒有上線"
+            if not unit["in_year"]
+            else "尚待確認"
+            if unit.get("review_pending")
+            else "主燃料設定為不排大修"
+        )
         raise ToolFailure("NOT_SCHEDULABLE", f"{unit['unit_name']} 在 {args.year} 年不能排大修（{reason}）")
     blocks = [dict(b) for b in ws["blocks"]]
     mine = sorted((b for b in blocks if b["unit_id"] == unit["unit_id"]), key=lambda b: b["start"])
@@ -893,8 +1159,9 @@ async def _propose_outage(args: OutageProposeArgs, ctx: ToolContext) -> ToolOutp
     new_blocks = core.sorted_blocks(new_blocks)
     periods = await outage_vcs.unit_periods()
     exempt = frozenset(u["unit_id"] for u in units if u["outage_exempt"])
+    pending = frozenset(u["unit_id"] for u in units if u.get("review_pending"))
     touched = {after["block_id"]} if after else set()
-    issues = [i for i in core.validate_blocks(new_blocks, args.year, periods, exempt) if i["block_id"] in touched]
+    issues = [i for i in core.validate_blocks(new_blocks, args.year, periods, exempt, pending) if i["block_id"] in touched]
     if issues:
         raise ToolFailure("INVALID_BLOCKS", "；".join(sorted({i["message"] for i in issues})))
     label = {"add": "新增", "move": "調整", "delete": "刪除"}[args.action]
@@ -907,7 +1174,12 @@ async def _propose_outage(args: OutageProposeArgs, ctx: ToolContext) -> ToolOutp
         ]
     )
     link = _outage_link(args.year)
-    body = {"base_commit_id": ws["base_commit_id"], "blocks": new_blocks, "expected_version": ws["version"]}
+    body = {
+        "base_commit_id": ws["base_commit_id"],
+        "blocks": new_blocks,
+        "adjustments": ws.get("adjustments") or [],
+        "expected_version": ws["version"],
+    }
     return _proposal_output(
         _proposal(
             "outage.block",
@@ -1070,9 +1342,10 @@ TOOLS: tuple[Tool, ...] = (
     Tool("outage_refs", "分支與標籤", "列出某年度大修排程的所有分支與標籤及其指向的版本。", "power.outage.view", YearArgs, _outage_refs),
     Tool("outage_blocks", "大修方塊", "查某年度某版本（預設 main）的大修方塊，可依機組／電廠與日期區間篩選；回傳方塊數、機組數與合計檢修容量。問「幾月有哪些機組大修」「某機組何時大修」時用。", "power.outage.view", BlockArgs, _outage_blocks),
     Tool("outage_units_for_year", "年度機組", "列出某年度有上線的機組，以及哪些需要排大修。", "power.outage.view", YearArgs, _outage_units),
+    Tool("outage_reserve", "備轉容量率", "查某年度某需求情境下，指定版本（預設 main）每天的日／夜尖峰備轉容量率、最低日與低於門檻的日子。問備轉、供電是否足夠、哪幾天不夠時用。", "power.outage.view", ReserveArgs, _outage_reserve),
     Tool("my_outage_workspace", "我的工作區", "查目前登入者在某年度大修排程工作區的狀態與未提交的變更。", "power.outage.view", YearArgs, _my_workspace),
-    Tool("propose_plant", "電廠變更預覽", "使用者要新增或修改電廠時用：產生變更預覽，使用者按確認後才會生效。", "power.unit.manage", PlantProposeArgs, _propose_plant),
-    Tool("propose_unit", "機組變更預覽", "使用者要新增或修改機組（名稱、代碼、電廠、燃料、容量、狀態）時用：產生變更預覽，使用者按確認後才會生效。新增時電廠、機組代碼、機組名稱、主燃料、容量都要由使用者明確提供，缺任何一項先問，不要呼叫。", "power.unit.manage", UnitProposeArgs, _propose_unit),
+    Tool("propose_plant", "電廠變更預覽", "使用者要新增或修改電廠時用。新增時不要追問細目，立刻呼叫；只帶使用者已說的欄位，缺的留空。工具會準備預設表單，使用者按前往填寫後再到表單儲存。修改既有電廠才產生確認預覽。", "power.unit.manage", PlantProposeArgs, _propose_plant, form_draft=True, form_subjects=("電廠",)),
+    Tool("propose_unit", "機組變更預覽", "使用者要新增或修改機組時用。新增時不要追問電廠、代碼、名稱、燃料或容量，立刻呼叫；只帶使用者已說的欄位，缺的留空。工具會準備預設表單，使用者按前往填寫後再到表單儲存。修改既有機組才產生確認預覽。", "power.unit.manage", UnitProposeArgs, _propose_unit, form_draft=True, form_subjects=("機組",)),
     Tool("propose_fuel", "燃料變更預覽", "使用者要新增或修改燃料時用：產生變更預覽，使用者按確認後才會生效。", "power.unit.manage", FuelProposeArgs, _propose_fuel),
     Tool("propose_outage_block", "大修方塊變更預覽", "使用者要在大修排程新增、移動或刪除某機組的大修方塊時用：產生只改本人工作區的預覽（不會 commit），使用者按確認後才會生效。新增與移動需要使用者給明確的起日與迄日；只說月份或期間不明時先問，不要呼叫。整台停機不要填 outage_mw。", "power.outage.edit", OutageProposeArgs, _propose_outage),
     Tool("list_users", "帳號清單", "列出系統帳號、姓名、角色與啟用狀態。", "admin.users", NoArgs, _list_users),
@@ -1094,6 +1367,7 @@ class ToolFailure(Exception):
 _REPO_ERRORS = {
     "REPO_NOT_FOUND": "這個年度尚未建立大修排程",
     "COMMIT_NOT_FOUND": "找不到這個版本",
+    "SCENARIO_NOT_FOUND": "找不到這個需求情境",
 }
 
 

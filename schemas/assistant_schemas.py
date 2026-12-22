@@ -18,7 +18,7 @@ class PageContext(StrictModel):
     path: Optional[str] = Field(None, max_length=200)
     year: Optional[int] = Field(None, ge=2000, le=2100)
     branch: Optional[str] = Field(None, max_length=64)
-    unit_id: Optional[str] = Field(None, pattern=r"^[0-9a-fA-F-]{36}$")
+    unit_id: Optional[int] = Field(None, ge=1)
 
 
 class MessageBody(StrictModel):

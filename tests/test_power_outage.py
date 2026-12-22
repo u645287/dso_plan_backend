@@ -30,6 +30,14 @@ def env():
     ).json()["data"]
 
     def unit(code, fuel, periods, secondary=None):
+        stamped = [
+            {
+                **p,
+                "primary_fuel_id": fuels[fuel]["fuel_id"],
+                "secondary_fuel_id": fuels[secondary]["fuel_id"] if secondary else None,
+            }
+            for p in periods
+        ]
         res = client.post(
             "/api/v1/power/units",
             headers=admin,
@@ -37,14 +45,13 @@ def env():
                 "plant_id": plant["plant_id"],
                 "unit_code": code,
                 "unit_name": code,
-                "primary_fuel_id": fuels[fuel]["fuel_id"],
-                "secondary_fuel_id": fuels[secondary]["fuel_id"] if secondary else None,
-                "periods": periods,
+                "periods": stamped,
             },
         )
         assert res.status_code == 200, res.text
         data = res.json()["data"]
-        assert data["secondary_fuel_name"] == (fuels[secondary]["fuel_name"] if secondary else None)
+        assert data["periods"][0]["primary_fuel_id"] == fuels[fuel]["fuel_id"]
+        assert data["periods"][0]["secondary_fuel_name"] == (fuels[secondary]["fuel_name"] if secondary else None)
         return data["unit_id"]
 
     u1 = unit("TST_U1", "gas", [{"effective_from": "2098-06-01", "status": "commercial", "capacity_mw": 500}])
@@ -55,7 +62,66 @@ def env():
         secondary="biomass",
     )
     u3 = unit("TST_W", "wind", [{"effective_from": "2099-01-01", "status": "commercial", "capacity_mw": 50}])
-    yield {"admin": admin, "power": power, "data": data, "fuels": fuels, "plant": plant, "u1": u1, "u2": u2, "u3": u3}
+    pending = client.post(
+        "/api/v1/power/units",
+        headers=admin,
+        json={
+            "plant_id": plant["plant_id"],
+            "unit_code": "TST_PND",
+            "unit_name": "TST_PND",
+            "review_pending": True,
+            "periods": [
+                {
+                    "effective_from": "2099-01-01",
+                    "status": "commercial",
+                    "capacity_mw": 200,
+                    "primary_fuel_id": fuels["gas"]["fuel_id"],
+                }
+            ],
+        },
+    )
+    assert pending.status_code == 200, pending.text
+    u4 = pending.json()["data"]["unit_id"]
+    metered = client.post(
+        "/api/v1/power/units",
+        headers=admin,
+        json={
+            "plant_id": plant["plant_id"],
+            "unit_code": "TST_M",
+            "unit_name": "TST_M",
+            "elec_ids": ["10000000001", "10000000002"],
+            "periods": [
+                {
+                    "effective_from": "2099-01-01",
+                    "status": "commercial",
+                    "capacity_mw": 10,
+                    "primary_fuel_id": fuels["gas"]["fuel_id"],
+                }
+            ],
+        },
+    )
+    assert metered.status_code == 200, metered.text
+    assert metered.json()["data"]["elec_ids"] == ["10000000001", "10000000002"]
+    clash = client.post(
+        "/api/v1/power/units",
+        headers=admin,
+        json={
+            "plant_id": plant["plant_id"],
+            "unit_code": "TST_M2",
+            "unit_name": "TST_M2",
+            "elec_ids": ["10000000001"],
+            "periods": [
+                {
+                    "effective_from": "2099-01-01",
+                    "status": "commercial",
+                    "capacity_mw": 10,
+                    "primary_fuel_id": fuels["gas"]["fuel_id"],
+                }
+            ],
+        },
+    )
+    assert clash.status_code == 400
+    yield {"admin": admin, "power": power, "data": data, "fuels": fuels, "plant": plant, "u1": u1, "u2": u2, "u3": u3, "u4": u4}
     _cleanup()
 
 
@@ -67,9 +133,16 @@ def ws(h):
     return client.get(f"{BASE}/workspace", headers=h).json()["data"]
 
 
-def save(h, blocks):
+def adj(aid, name, start, end, day_mw=0, night_mw=0, note=""):
+    return {"adj_id": aid, "name": name, "start": start, "end": end, "day_mw": day_mw, "night_mw": night_mw, "note": note}
+
+
+def save(h, blocks, adjustments=None):
     state = ws(h)
-    res = client.put(f"{BASE}/workspace", headers=h, json={"base_commit_id": state["base_commit_id"], "blocks": blocks})
+    body = {"base_commit_id": state["base_commit_id"], "blocks": blocks}
+    if adjustments is not None:
+        body["adjustments"] = adjustments
+    res = client.put(f"{BASE}/workspace", headers=h, json=body)
     assert res.status_code == 200, res.text
     return res.json()["data"]
 
@@ -88,9 +161,15 @@ def test_unit_rules(env):
             "plant_id": env["plant"]["plant_id"],
             "unit_code": "TST_BAD",
             "unit_name": "bad",
-            "primary_fuel_id": env["fuels"]["gas"]["fuel_id"],
-            "secondary_fuel_id": env["fuels"]["oil"]["fuel_id"],
-            "periods": [{"effective_from": "2080-01-01", "status": "test", "capacity_mw": 1}],
+            "periods": [
+                {
+                    "effective_from": "2080-01-01",
+                    "status": "test",
+                    "capacity_mw": 1,
+                    "primary_fuel_id": env["fuels"]["gas"]["fuel_id"],
+                    "secondary_fuel_id": env["fuels"]["oil"]["fuel_id"],
+                }
+            ],
         },
     )
     assert res.json()["error_code"] == "UNIT_OUT_OF_PLANT"
@@ -101,13 +180,21 @@ def test_unit_rules(env):
             "plant_id": env["plant"]["plant_id"],
             "unit_code": "TST_BAD",
             "unit_name": "bad",
-            "primary_fuel_id": env["fuels"]["gas"]["fuel_id"],
-            "secondary_fuel_id": env["fuels"]["gas"]["fuel_id"],
+            "periods": [
+                {
+                    "effective_from": "2090-01-01",
+                    "status": "commercial",
+                    "capacity_mw": 1,
+                    "primary_fuel_id": env["fuels"]["gas"]["fuel_id"],
+                    "secondary_fuel_id": env["fuels"]["gas"]["fuel_id"],
+                }
+            ],
         },
     )
     assert res.json()["error_code"] == "SECONDARY_SAME_AS_PRIMARY"
     units = {u["unit_id"]: u for u in client.get("/api/v1/power/units", headers=admin).json()["data"]}
-    assert units[env["u1"]]["secondary_fuel_id"] is None and units[env["u1"]]["secondary_fuel_name"] is None
+    assert units[env["u1"]]["periods"][0]["secondary_fuel_id"] is None
+    assert units[env["u1"]]["periods"][0]["secondary_fuel_name"] is None
     assert client.get("/api/v1/power/units", headers=env["data"]).status_code == 403
     assert client.get("/api/v1/power/outage/repos", headers=env["data"]).status_code == 403
 
@@ -119,6 +206,10 @@ def test_outage_flow(env):
 
     units = {u["unit_id"]: u for u in client.get(f"{BASE}/units", headers=power).json()["data"]}
     assert units[u1]["schedulable"] and not units[u3]["schedulable"]
+    assert not units[env["u4"]]["schedulable"]
+    blocked = save(power, [blk("pnd", env["u4"], "2099-02-01", "2099-03-01")])
+    assert any(i["code"] == "REVIEW_PENDING" for i in blocked["issues"])
+    save(power, [])
 
     save(power, [blk("a", u1, "2099-02-01", "2099-03-01")])
     assert commit(power).json()["error_code"] == "APPROVE_REQUIRED"
@@ -152,7 +243,28 @@ def test_outage_flow(env):
     save(power, [blk("w", u3, "2099-02-01", "2099-03-01")])
     assert commit(power).json()["error_code"] == "INVALID_BLOCKS"
     save(power, [blk("a", u1, "2099-02-01", "2099-03-01", mw=150, note="GT1")])
+    saved_adj = save(
+        power,
+        [blk("a", u1, "2099-02-01", "2099-03-01", mw=150, note="GT1")],
+        [adj("m1", "民營", "2099-02-01", "2099-03-01", 50, -10)],
+    )
+    assert saved_adj["dirty"] is True
+    assert saved_adj["adjustments"][0]["name"] == "民營"
+    overlap = save(
+        power,
+        [blk("a", u1, "2099-02-01", "2099-03-01", mw=150, note="GT1")],
+        [adj("m1", "民營", "2099-02-01", "2099-03-01", 50, -10), adj("m2", "民營", "2099-02-15", "2099-03-10", 20, 20)],
+    )
+    assert any(i.get("adj_id") == "m1" and i["code"] == "OVERLAP" for i in overlap["issues"])
+    assert commit(power).json()["error_code"] == "INVALID_BLOCKS"
+    save(
+        power,
+        [blk("a", u1, "2099-02-01", "2099-03-01", mw=150, note="GT1")],
+        [adj("m1", "民營", "2099-02-01", "2099-03-01", 50, -10)],
+    )
     assert commit(power, "p1 第一版").status_code == 200
+    detail = client.get(f"{BASE}/commits/{ws(power)['base_commit_id']}", headers=power).json()["data"]
+    assert detail["adjustments"][0]["day_mw"] == 50
 
     # BRANCH_MOVED：admin 先在 p1 commit，power01 再 commit 要先更新
     client.post(f"{BASE}/checkout", headers=admin, json={"branch": "p1"})

@@ -86,7 +86,7 @@ async def create_role(
 
 
 @router.get("/admin/roles/{role_id}")
-async def get_role(role_id: str, current_user: dict = Depends(require_permission("admin.users"))):
+async def get_role(role_id: int, current_user: dict = Depends(require_permission("admin.users"))):
     row = await admin_rbac.aget_role(role_id)
     if not row:
         raise ApiError(404, "角色不存在", "ROLE_NOT_FOUND")
@@ -95,7 +95,7 @@ async def get_role(role_id: str, current_user: dict = Depends(require_permission
 
 @router.patch("/admin/roles/{role_id}")
 async def update_role(
-    role_id: str,
+    role_id: int,
     body: UpdateRoleRequest,
     request: Request,
     current_user: dict = Depends(require_permission("admin.users")),
@@ -119,7 +119,7 @@ async def update_role(
 
 @router.put("/admin/roles/{role_id}/permissions")
 async def update_role_permissions(
-    role_id: str,
+    role_id: int,
     body: UpdateRolePermissionsRequest,
     request: Request,
     current_user: dict = Depends(require_permission("admin.users")),
@@ -140,7 +140,7 @@ async def update_role_permissions(
 
 @router.delete("/admin/roles/{role_id}")
 async def delete_role(
-    role_id: str,
+    role_id: int,
     request: Request,
     current_user: dict = Depends(require_permission("admin.users")),
 ):
@@ -183,7 +183,7 @@ async def create_permission(
 
 @router.patch("/admin/permissions/{permission_id}")
 async def update_permission(
-    permission_id: str,
+    permission_id: int,
     body: UpdatePermissionRequest,
     request: Request,
     current_user: dict = Depends(require_permission("admin.users")),
@@ -207,7 +207,7 @@ async def update_permission(
 
 @router.delete("/admin/permissions/{permission_id}")
 async def delete_permission(
-    permission_id: str,
+    permission_id: int,
     request: Request,
     current_user: dict = Depends(require_permission("admin.users")),
 ):
@@ -254,14 +254,14 @@ async def create_user(
 
 @router.patch("/admin/users/{user_id}")
 async def update_user(
-    user_id: str,
+    user_id: int,
     body: UpdateUserRequest,
     request: Request,
     current_user: dict = Depends(require_permission("admin.users")),
 ):
     if body.password is not None and len(body.password) < 8:
         raise ApiError(400, "密碼至少 8 碼", "PASSWORD_TOO_SHORT")
-    if body.is_active is False and str(current_user.get("user_id")) == user_id:
+    if body.is_active is False and int(current_user.get("user_id")) == user_id:
         raise ApiError(400, "不可停用目前登入的帳號", "SELF_DENIED")
     if body.user_name is not None and not body.user_name.strip():
         raise ApiError(400, "請填寫姓名", "INVALID_INPUT")
@@ -287,11 +287,11 @@ async def update_user(
 
 @router.delete("/admin/users/{user_id}")
 async def delete_user(
-    user_id: str,
+    user_id: int,
     request: Request,
     current_user: dict = Depends(require_permission("admin.users")),
 ):
-    if str(current_user.get("user_id")) == user_id:
+    if int(current_user.get("user_id")) == user_id:
         raise ApiError(400, "不可刪除目前登入的帳號", "SELF_DENIED")
     try:
         await admin_users.adelete_user(user_id)
@@ -345,7 +345,7 @@ async def create_api_key(
 
 @router.post("/admin/api-keys/{api_key_id}/revoke")
 async def revoke_api_key(
-    api_key_id: str,
+    api_key_id: int,
     request: Request,
     current_user: dict = Depends(require_permission("admin.api_keys")),
 ):

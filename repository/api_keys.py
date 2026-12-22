@@ -86,7 +86,7 @@ async def acreate_key(
     row = await db_manager.aexecute_returning(
         """
         INSERT INTO api_key (name, key_prefix, key_hash, scopes, allowed_ips, created_by)
-        VALUES (:name, :prefix, :key_hash, :scopes, :allowed_ips, CAST(:created_by AS uuid))
+        VALUES (:name, :prefix, :key_hash, :scopes, :allowed_ips, :created_by)
         RETURNING api_key_id, name, key_prefix, scopes, created_at
         """,
         {
@@ -108,7 +108,7 @@ async def arevoke_key(api_key_id: str) -> None:
         """
         UPDATE api_key
         SET revoked_at = now()
-        WHERE api_key_id = CAST(:id AS uuid) AND revoked_at IS NULL
+        WHERE api_key_id = :id AND revoked_at IS NULL
         """,
         {"id": api_key_id},
     )
@@ -140,7 +140,7 @@ async def aauthenticate_api_key(raw_key: str, client_ip: Optional[str]) -> dict:
         raise ValueError("API_KEY_IP_DENIED")
     scopes = [str(s) for s in _as_list(row.get("scopes"))]
     await db_manager.aexecute(
-        "UPDATE api_key SET last_used_at = now() WHERE api_key_id = CAST(:id AS uuid)",
+        "UPDATE api_key SET last_used_at = now() WHERE api_key_id = :id",
         {"id": str(row["api_key_id"])},
     )
     return {

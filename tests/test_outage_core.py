@@ -65,6 +65,16 @@ def test_exempt_unit_cannot_be_scheduled():
     assert [i["code"] for i in issues] == ["EXEMPT_UNIT"]
 
 
+def test_pending_unit_cannot_be_scheduled():
+    issues = core.validate_blocks(
+        [blk("a", "2027-02-01", "2027-03-01", unit="u2")],
+        2027,
+        UNITS,
+        pending=frozenset({"u2"}),
+    )
+    assert [i["code"] for i in issues] == ["REVIEW_PENDING"]
+
+
 def test_partial_outage_capacity():
     ok = [blk("a", "2027-02-01", "2027-03-01", mw=150)]
     assert core.validate_blocks(ok, 2027, UNITS) == []

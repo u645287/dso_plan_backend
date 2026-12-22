@@ -1,10 +1,17 @@
 """電源課機組管理：燃料、電廠、機組與多段生效期間。"""
 from __future__ import annotations
 
+import re
+from datetime import date
 from typing import Any, Optional
 
 from database.manager import db_manager
 from repository.periods import FAR_FUTURE, as_date, check_periods, covered
+
+_METER = re.compile(r"^[0-9A-Za-z_-]{1,32}$")
+_UNIT_NUMBER = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+LINK_ROLES = ("B", "C", "L", "K")
+BODY_ROLES = ("B", "C")
 
 _FUEL_COLS = """
     fuel_id, fuel_code, fuel_name, category, stack_order, outage_exempt,
@@ -20,7 +27,68 @@ def _period_out(row: dict) -> dict:
     if "status" in row:
         out["status"] = row["status"]
         out["capacity_mw"] = float(row["capacity_mw"])
+    if "primary_fuel_id" in row:
+        out["primary_fuel_id"] = row["primary_fuel_id"]
+        out["secondary_fuel_id"] = row.get("secondary_fuel_id")
+        out["primary_fuel_code"] = row.get("primary_fuel_code")
+        out["primary_fuel_name"] = row.get("primary_fuel_name")
+        out["secondary_fuel_name"] = row.get("secondary_fuel_name")
+        out["stack_order"] = int(row["stack_order"]) if row.get("stack_order") is not None else 0
+        out["light_color"] = row.get("light_color")
+        out["light_opacity"] = int(row["light_opacity"]) if row.get("light_opacity") is not None else 100
+        out["hatched"] = bool(row.get("hatched"))
+        out["outage_exempt"] = bool(row.get("outage_exempt"))
     return out
+
+
+def _covers(period: dict, day: date) -> bool:
+    start = as_date(period["effective_from"])
+    end = as_date(period.get("effective_to")) or FAR_FUTURE
+    return start <= day < end
+
+
+def display_period(periods: list[dict], day: date) -> Optional[dict]:
+    """優先取涵蓋當日的那段；否則取下一段，再否則取最近一段。"""
+    for period in periods:
+        if _covers(period, day):
+            return period
+    future = [p for p in periods if as_date(p["effective_from"]) > day]
+    if future:
+        return min(future, key=lambda p: as_date(p["effective_from"]))
+    past = [p for p in periods if as_date(p["effective_from"]) <= day]
+    if past:
+        return max(past, key=lambda p: as_date(p["effective_from"]))
+    return None
+
+
+_EMPTY_FUEL = {
+    "primary_fuel_id": None,
+    "primary_fuel_code": None,
+    "primary_fuel_name": None,
+    "secondary_fuel_id": None,
+    "secondary_fuel_name": None,
+    "stack_order": 9999,
+    "light_color": "#D6CFBD",
+    "light_opacity": 100,
+    "hatched": False,
+    "outage_exempt": False,
+}
+
+
+def apply_fuel_snapshot(unit: dict, period: Optional[dict]) -> None:
+    if not period:
+        unit.update(_EMPTY_FUEL)
+        return
+    unit["primary_fuel_id"] = period.get("primary_fuel_id")
+    unit["primary_fuel_code"] = period.get("primary_fuel_code")
+    unit["primary_fuel_name"] = period.get("primary_fuel_name")
+    unit["secondary_fuel_id"] = period.get("secondary_fuel_id")
+    unit["secondary_fuel_name"] = period.get("secondary_fuel_name")
+    unit["stack_order"] = int(period["stack_order"]) if period.get("stack_order") is not None else 9999
+    unit["light_color"] = period.get("light_color") or "#D6CFBD"
+    unit["light_opacity"] = int(period.get("light_opacity") or 100)
+    unit["hatched"] = bool(period.get("hatched"))
+    unit["outage_exempt"] = bool(period.get("outage_exempt"))
 
 
 # ---------- 燃料 ----------
@@ -30,8 +98,8 @@ async def alist_fuels() -> list[dict]:
     rows = await db_manager.aquery(
         f"""
         SELECT {_FUEL_COLS},
-               (SELECT count(*) FROM unit u
-                WHERE u.primary_fuel_id = f.fuel_id OR u.secondary_fuel_id = f.fuel_id) AS unit_count
+               (SELECT count(DISTINCT up.unit_id) FROM unit_period up
+                WHERE up.primary_fuel_id = f.fuel_id OR up.secondary_fuel_id = f.fuel_id) AS unit_count
         FROM fuel f
         ORDER BY stack_order, fuel_code
         """
@@ -84,7 +152,11 @@ async def adelete_fuel(fuel_id: str) -> dict:
         if not rows:
             raise ValueError("FUEL_NOT_FOUND")
         used = await tx.query(
-            "SELECT 1 FROM unit WHERE primary_fuel_id = :id OR secondary_fuel_id = :id LIMIT 1",
+            """
+            SELECT 1 FROM unit_period
+            WHERE primary_fuel_id = :id OR secondary_fuel_id = :id
+            LIMIT 1
+            """,
             {"id": fuel_id},
         )
         if used:
@@ -230,14 +302,21 @@ class PeriodConflict(ValueError):
 
 _UNIT_SQL = """
 SELECT u.unit_id, u.unit_code, u.unit_name, u.sort_order, u.plant_id,
-       u.primary_fuel_id, u.secondary_fuel_id,
-       p.plant_code, p.plant_name, p.ownership, p.sort_order AS plant_sort,
-       f.fuel_name AS primary_fuel_name, f.light_color, f.light_opacity, f.hatched,
-       f.outage_exempt, sf.fuel_name AS secondary_fuel_name
+       u.ownership, u.review_pending, u.review_note,
+       p.plant_code, p.plant_name, p.ownership AS plant_ownership, p.sort_order AS plant_sort
 FROM unit u
 JOIN plant p ON p.plant_id = u.plant_id
-JOIN fuel f ON f.fuel_id = u.primary_fuel_id
-LEFT JOIN fuel sf ON sf.fuel_id = u.secondary_fuel_id
+"""
+
+_PERIOD_SQL = """
+SELECT up.unit_id, up.effective_from, up.effective_to, up.status, up.capacity_mw,
+       up.primary_fuel_id, up.secondary_fuel_id,
+       f.fuel_code AS primary_fuel_code, f.fuel_name AS primary_fuel_name, f.stack_order,
+       f.light_color, f.light_opacity, f.hatched, f.outage_exempt,
+       sf.fuel_name AS secondary_fuel_name
+FROM unit_period up
+JOIN fuel f ON f.fuel_id = up.primary_fuel_id
+LEFT JOIN fuel sf ON sf.fuel_id = up.secondary_fuel_id
 """
 
 
@@ -247,33 +326,247 @@ async def alist_units(unit_id: Optional[str] = None) -> list[dict]:
     units = await db_manager.aquery(
         f"{_UNIT_SQL} {where} ORDER BY p.sort_order, p.plant_code, u.sort_order, u.unit_code", params
     )
-    periods = await db_manager.aquery(
-        """
-        SELECT unit_id, effective_from, effective_to, status, capacity_mw
-        FROM unit_period ORDER BY effective_from
-        """
-    )
+    periods = await db_manager.aquery(f"{_PERIOD_SQL} ORDER BY up.effective_from")
     periods_by: dict[str, list[dict]] = {}
     for r in periods:
         periods_by.setdefault(r["unit_id"], []).append(_period_out(r))
+    meters = await db_manager.aquery(
+        "SELECT unit_id, elec_id FROM unit_meter ORDER BY elec_id"
+    )
+    meters_by: dict[str, list[str]] = {}
+    for r in meters:
+        meters_by.setdefault(r["unit_id"], []).append(r["elec_id"])
+    links = await db_manager.aquery(
+        """
+        SELECT unit_id, gdis_unit_id, unit_number, link_role, unit_name
+        FROM gdis_unit_link
+        WHERE unit_id IS NOT NULL
+        ORDER BY link_role, gdis_unit_id
+        """
+    )
+    links_by: dict[Any, list[dict]] = {}
+    for r in links:
+        links_by.setdefault(r["unit_id"], []).append(
+            {
+                "gdis_unit_id": r["gdis_unit_id"],
+                "unit_number": r["unit_number"],
+                "link_role": r["link_role"],
+                "unit_name": r["unit_name"],
+            }
+        )
+    today = date.today()
     for u in units:
-        u["periods"] = periods_by.get(u["unit_id"], [])
+        rows = periods_by.get(u["unit_id"], [])
+        u["periods"] = rows
+        u["elec_ids"] = meters_by.get(u["unit_id"], [])
+        u["gdis_links"] = links_by.get(u["unit_id"], [])
+        apply_fuel_snapshot(u, display_period(rows, today))
     return units
+
+
+def _clean_link(data: dict) -> dict:
+    try:
+        gdis_unit_id = int(data["gdis_unit_id"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("GDIS_UNIT_ID_INVALID") from exc
+    if gdis_unit_id < 1:
+        raise ValueError("GDIS_UNIT_ID_INVALID")
+    unit_number = str(data.get("unit_number") or "").strip()
+    if not _UNIT_NUMBER.fullmatch(unit_number):
+        raise ValueError("UNIT_NUMBER_INVALID")
+    role = str(data.get("link_role") or "").strip()
+    if role not in LINK_ROLES:
+        raise ValueError("LINK_ROLE_INVALID")
+    name = data.get("unit_name")
+    name = None if name in (None, "") else str(name).strip()[:128] or None
+    unit_id = data.get("unit_id")
+    return {
+        "gdis_unit_id": gdis_unit_id,
+        "unit_number": unit_number,
+        "link_role": role,
+        "unit_name": name,
+        "unit_id": int(unit_id) if unit_id not in (None, "") else None,
+    }
+
+
+async def _ensure_unit(tx, unit_id: int) -> None:
+    found = await tx.query("SELECT 1 FROM unit WHERE unit_id = :id", {"id": unit_id})
+    if not found:
+        raise ValueError("UNIT_NOT_FOUND")
+
+
+async def _assert_link_unique(tx, gdis_unit_id: int, unit_number: str, *, creating: bool) -> None:
+    taken_id = await tx.query(
+        "SELECT unit_id FROM gdis_unit_link WHERE gdis_unit_id = :id",
+        {"id": gdis_unit_id},
+    )
+    if creating and taken_id:
+        raise ValueError("GDIS_UNIT_ID_EXISTS")
+    if not creating and not taken_id:
+        raise ValueError("GDIS_LINK_NOT_FOUND")
+    taken_number = await tx.query(
+        """
+        SELECT gdis_unit_id FROM gdis_unit_link
+        WHERE unit_number = :n AND gdis_unit_id <> :id
+        """,
+        {"n": unit_number, "id": gdis_unit_id},
+    )
+    if taken_number:
+        raise ValueError("UNIT_NUMBER_EXISTS")
+
+
+async def _body_link_count(tx, unit_id: int, exclude_gdis_unit_id: int) -> int:
+    rows = await tx.query(
+        """
+        SELECT count(*) AS n
+        FROM gdis_unit_link
+        WHERE unit_id = :u
+          AND link_role IN ('B', 'C')
+          AND gdis_unit_id <> :x
+        """,
+        {"u": unit_id, "x": exclude_gdis_unit_id},
+    )
+    return int(rows[0]["n"])
+
+
+async def acreate_gdis_link(unit_id: int, data: dict) -> dict:
+    payload = _clean_link({**data, "unit_id": unit_id})
+    async with db_manager.atransaction() as tx:
+        await _ensure_unit(tx, unit_id)
+        await _assert_link_unique(tx, payload["gdis_unit_id"], payload["unit_number"], creating=True)
+        await tx.execute(
+            """
+            INSERT INTO gdis_unit_link (
+                gdis_unit_id, unit_id, link_role, unit_name, unit_number
+            )
+            VALUES (:gid, :uid, :role, :n, :num)
+            """,
+            {
+                "gid": payload["gdis_unit_id"],
+                "uid": unit_id,
+                "role": payload["link_role"],
+                "n": payload["unit_name"],
+                "num": payload["unit_number"],
+            },
+        )
+    return (await alist_units(unit_id))[0]
+
+
+async def aupdate_gdis_link(gdis_unit_id: int, data: dict) -> dict:
+    payload = _clean_link({**data, "gdis_unit_id": gdis_unit_id})
+    if not payload["unit_id"]:
+        raise ValueError("UNIT_NOT_FOUND")
+    async with db_manager.atransaction() as tx:
+        current = await tx.query(
+            """
+            SELECT gdis_unit_id, unit_id, link_role
+            FROM gdis_unit_link WHERE gdis_unit_id = :id FOR UPDATE
+            """,
+            {"id": gdis_unit_id},
+        )
+        if not current:
+            raise ValueError("GDIS_LINK_NOT_FOUND")
+        await _ensure_unit(tx, payload["unit_id"])
+        await _assert_link_unique(tx, gdis_unit_id, payload["unit_number"], creating=False)
+        old_unit_id = current[0]["unit_id"]
+        old_role = current[0]["link_role"]
+        moving = old_unit_id != payload["unit_id"]
+        losing_body = old_role in BODY_ROLES and (moving or payload["link_role"] not in BODY_ROLES)
+        if old_unit_id and losing_body and await _body_link_count(tx, old_unit_id, gdis_unit_id) == 0:
+            raise ValueError("GDIS_LINK_LAST_BODY")
+        await tx.execute(
+            """
+            UPDATE gdis_unit_link
+            SET unit_id = :uid, unit_number = :num, link_role = :role,
+                unit_name = :n, updated_at = now()
+            WHERE gdis_unit_id = :gid
+            """,
+            {
+                "uid": payload["unit_id"],
+                "num": payload["unit_number"],
+                "role": payload["link_role"],
+                "n": payload["unit_name"],
+                "gid": gdis_unit_id,
+            },
+        )
+    return (await alist_units(payload["unit_id"]))[0]
+
+
+async def adelete_gdis_link(gdis_unit_id: int) -> dict:
+    async with db_manager.atransaction() as tx:
+        current = await tx.query(
+            """
+            SELECT gdis_unit_id, unit_id, link_role, unit_number
+            FROM gdis_unit_link WHERE gdis_unit_id = :id FOR UPDATE
+            """,
+            {"id": gdis_unit_id},
+        )
+        if not current:
+            raise ValueError("GDIS_LINK_NOT_FOUND")
+        row = current[0]
+        if row["unit_id"] and row["link_role"] in BODY_ROLES:
+            if await _body_link_count(tx, row["unit_id"], gdis_unit_id) == 0:
+                raise ValueError("GDIS_LINK_LAST_BODY")
+        await tx.execute("DELETE FROM gdis_unit_link WHERE gdis_unit_id = :id", {"id": gdis_unit_id})
+        unit_id = row["unit_id"]
+    if unit_id:
+        found = await alist_units(unit_id)
+        return found[0] if found else {"unit_id": unit_id, "gdis_links": []}
+    return {"gdis_unit_id": gdis_unit_id}
+
+
+def clean_meters(values: Optional[list]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values or []:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if not _METER.fullmatch(text):
+            raise ValueError("METER_INVALID")
+        if text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
+async def _replace_unit_meters(tx, unit_id: str, meters: list[str]) -> None:
+    await tx.execute("DELETE FROM unit_meter WHERE unit_id = :id", {"id": unit_id})
+    for meter in meters:
+        taken = await tx.query(
+            "SELECT unit_id FROM unit_meter WHERE elec_id = :m",
+            {"m": meter},
+        )
+        if taken:
+            raise ValueError("METER_EXISTS")
+        await tx.execute(
+            "INSERT INTO unit_meter (unit_id, elec_id) VALUES (:u, :m)",
+            {"u": unit_id, "m": meter},
+        )
 
 
 async def _validate_unit(tx, data: dict) -> None:
     check_periods(data["periods"])
-    fuel_ids = [data["primary_fuel_id"]]
-    if data.get("secondary_fuel_id"):
-        if data["secondary_fuel_id"] == data["primary_fuel_id"]:
+    fuel_ids: list[str] = []
+    for period in data["periods"]:
+        primary = period.get("primary_fuel_id")
+        if not primary:
+            raise ValueError("PERIOD_FUEL_REQUIRED")
+        secondary = period.get("secondary_fuel_id")
+        if secondary and secondary == primary:
             raise ValueError("SECONDARY_SAME_AS_PRIMARY")
-        fuel_ids.append(data["secondary_fuel_id"])
-    rows = await tx.query(
-        "SELECT fuel_id FROM fuel WHERE fuel_id::text = ANY(string_to_array(:ids, ','))",
-        {"ids": ",".join(fuel_ids)},
-    )
-    if len(rows) != len(fuel_ids):
-        raise ValueError("FUEL_NOT_FOUND")
+        fuel_ids.append(primary)
+        if secondary:
+            fuel_ids.append(secondary)
+    unique = list(dict.fromkeys(fuel_ids))
+    if unique:
+        rows = await tx.query(
+            "SELECT fuel_id FROM fuel WHERE fuel_id = ANY(string_to_array(:ids, ',')::bigint[])",
+            {"ids": ",".join(str(x) for x in unique)},
+        )
+        if len(rows) != len(unique):
+            raise ValueError("FUEL_NOT_FOUND")
     plant = await tx.query("SELECT 1 FROM plant WHERE plant_id = :id FOR UPDATE", {"id": data["plant_id"]})
     if not plant:
         raise ValueError("PLANT_NOT_FOUND")
@@ -287,8 +580,11 @@ async def _replace_unit_periods(tx, unit_id: str, data: dict) -> None:
     for p in data["periods"]:
         await tx.execute(
             """
-            INSERT INTO unit_period (unit_id, effective_from, effective_to, status, capacity_mw)
-            VALUES (:u, :f, :t, :s, :c)
+            INSERT INTO unit_period (
+                unit_id, effective_from, effective_to, status, capacity_mw,
+                primary_fuel_id, secondary_fuel_id
+            )
+            VALUES (:u, :f, :t, :s, :c, :pf, :sf)
             """,
             {
                 "u": unit_id,
@@ -296,11 +592,28 @@ async def _replace_unit_periods(tx, unit_id: str, data: dict) -> None:
                 "t": as_date(p.get("effective_to")),
                 "s": p["status"],
                 "c": p["capacity_mw"],
+                "pf": p["primary_fuel_id"],
+                "sf": p.get("secondary_fuel_id"),
             },
         )
 
 
-_UNIT_FIELDS = ("plant_id", "unit_code", "unit_name", "primary_fuel_id", "secondary_fuel_id", "sort_order")
+def clean_review_note(pending: bool, note: Optional[str]) -> Optional[str]:
+    if not pending:
+        return None
+    text = str(note or "").strip()
+    return text[:500] or None
+
+
+_UNIT_FIELDS = (
+    "plant_id",
+    "unit_code",
+    "unit_name",
+    "ownership",
+    "review_pending",
+    "review_note",
+    "sort_order",
+)
 
 
 async def acreate_unit(data: dict) -> dict:
@@ -309,15 +622,21 @@ async def acreate_unit(data: dict) -> dict:
         if exists:
             raise ValueError("UNIT_EXISTS")
         await _validate_unit(tx, data)
+        data = {**data, "review_note": clean_review_note(bool(data.get("review_pending")), data.get("review_note"))}
         row = await tx.execute_returning(
             """
-            INSERT INTO unit (plant_id, unit_code, unit_name, primary_fuel_id, secondary_fuel_id, sort_order)
-            VALUES (:plant_id, :unit_code, :unit_name, :primary_fuel_id, :secondary_fuel_id, :sort_order)
+            INSERT INTO unit (
+                plant_id, unit_code, unit_name, ownership, review_pending, review_note, sort_order
+            )
+            VALUES (
+                :plant_id, :unit_code, :unit_name, :ownership, :review_pending, :review_note, :sort_order
+            )
             RETURNING unit_id
             """,
             {k: data.get(k) for k in _UNIT_FIELDS},
         )
         await _replace_unit_periods(tx, row["unit_id"], data)
+        await _replace_unit_meters(tx, row["unit_id"], clean_meters(data.get("elec_ids")))
     return (await alist_units(row["unit_id"]))[0]
 
 
@@ -327,16 +646,19 @@ async def aupdate_unit(unit_id: str, data: dict) -> dict:
         if not found:
             raise ValueError("UNIT_NOT_FOUND")
         await _validate_unit(tx, data)
+        data = {**data, "review_note": clean_review_note(bool(data.get("review_pending")), data.get("review_note"))}
         await tx.execute(
             """
             UPDATE unit SET plant_id = :plant_id, unit_name = :unit_name,
-                primary_fuel_id = :primary_fuel_id, secondary_fuel_id = :secondary_fuel_id,
+                ownership = :ownership,
+                review_pending = :review_pending, review_note = :review_note,
                 sort_order = :sort_order, updated_at = now()
             WHERE unit_id = :unit_id
             """,
             {**{k: data.get(k) for k in _UNIT_FIELDS if k != "unit_code"}, "unit_id": unit_id},
         )
         await _replace_unit_periods(tx, unit_id, data)
+        await _replace_unit_meters(tx, unit_id, clean_meters(data.get("elec_ids")))
     return (await alist_units(unit_id))[0]
 
 
