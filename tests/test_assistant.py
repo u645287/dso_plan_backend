@@ -9,8 +9,9 @@ from app import app
 from assistant import help as help_docs
 from assistant import llm as llm_mod
 from assistant.llm import ChatChunk
-from assistant.orchestrator import _clean, _inline_call
-from assistant.tools import ToolContext, _scrub, run_tool
+from assistant.contract import date_evidence, is_placeholder
+from assistant.orchestrator import _clean, _inline_call, _needs_help_tool
+from assistant.tools import ToolContext, _pick, _scrub, allowed_tools, run_tool
 from config import get_settings
 from database.manager import db_manager
 from repository import assistant_queries, home, outage_vcs
@@ -160,6 +161,7 @@ def test_tools_offered_follow_role(fake):
     names = {t["name"] for t in data["tools"]}
     assert data["online"] is True
     assert "search_help" in names
+    assert "describe_schema" in names and "run_readonly_sql" in names
     assert not any(
         n.startswith("outage_") or n.startswith("propose_") or n in ("list_users", "list_api_keys", "list_units")
         for n in names
@@ -337,6 +339,8 @@ def test_every_tool_is_read_only():
     year = years[0]["plan_year"] if years else 2027
     args = {
         "search_help": {"query": "合併"},
+        "run_readonly_sql": {"sql": "SELECT unit_name FROM assistant_unit"},
+        "describe_schema": {},
         "outage_log": {"year": year},
         "outage_commit_detail": {"year": year, "commit": "main"},
         "outage_diff": {"year": year, "a": "main", "b": "main"},
@@ -510,3 +514,127 @@ def test_proposal_stream_result_is_owner_only(fake):
     assert audit and audit[0]["detail"]["status"] == "cancelled"
     again = client.post(url, json={"status": "applied"}, headers=headers)
     assert again.status_code == 409
+
+
+def test_fail_payload_and_pick_report_incomplete_options():
+    items = [{"unit_name": f"機組{i}", "unit_code": f"U{i}"} for i in range(12)]
+    try:
+        _pick(items, "沒有這台", ("unit_code", "unit_name"), "機組")
+        raise AssertionError("should fail")
+    except Exception as exc:
+        assert exc.code == "NOT_FOUND"
+        assert exc.total == 12
+        assert exc.options and len(exc.options) == 10
+        assert "清單不完整" in exc.message
+    assert is_placeholder("YYYY-MM-DD")
+    assert is_placeholder("機組名稱或代碼")
+    dates, month_days, has_day = date_evidence(("2027 年 11 月 1 日到 11 月 10 日",))
+    assert has_day
+    assert (11, 1) in month_days and (11, 10) in month_days
+    assert any(d.isoformat() == "2027-11-01" for d in dates)
+
+
+def test_preview_guards_and_form_placeholders():
+    async def go():
+        admin_user = await auth_repo.aget_me("admin")
+        power_user = await auth_repo.aget_me("power01")
+        today = await home.atoday()
+        admin = ToolContext(admin_user, today)
+        grounded = ToolContext(
+            admin_user,
+            today,
+            user_texts=("我想在2027年的主分支新增一台檢修", "大觀"),
+        )
+        dated = ToolContext(
+            admin_user,
+            today,
+            user_texts=("把台中#10 在 2027 年 11 月 1 日到 11 月 10 日排大修。",),
+        )
+        power = ToolContext(power_user, today)
+        try:
+            placeholder = await run_tool(
+                "propose_outage_block",
+                {"year": 2027, "action": "add", "unit": "機組名稱或代碼", "start": "YYYY-MM-DD", "end": "YYYY-MM-DD"},
+                admin,
+            )
+            guessed = await run_tool(
+                "propose_outage_block",
+                {"year": 2027, "action": "add", "unit": "大觀", "start": "2027-01-01", "end": "2027-02-01"},
+                grounded,
+            )
+            missing_year = await run_tool("outage_blocks", {"year": 2099}, admin)
+            draft = await run_tool(
+                "propose_unit",
+                {
+                    "action": "create",
+                    "unit_code": "機組代碼（英數、底線、連字號）；新增時有講才填，沒講就留空",
+                    "unit_name": "機組名稱；新增時有講才填，沒講就留空",
+                },
+                power,
+            )
+            ws = await assistant_queries.aworkspace_draft(2027, admin_user["user_id"])
+            refs = await outage_vcs.alist_refs(2027)
+            other = next((b["name"] for b in refs["branches"] if b["name"] != ws["branch"]), None)
+            mismatch = None
+            if other:
+                mismatch = await run_tool(
+                    "propose_outage_block",
+                    {
+                        "year": 2027,
+                        "action": "add",
+                        "unit": "台中#10",
+                        "start": "2027-11-01",
+                        "end": "2027-11-11",
+                        "branch": other,
+                    },
+                    dated,
+                )
+            return placeholder, guessed, missing_year, draft, mismatch, ws["branch"], other
+        finally:
+            await db_manager.adispose()
+
+    placeholder, guessed, missing_year, draft, mismatch, branch, other = asyncio.run(go())
+    assert placeholder.ok is False
+    assert placeholder.payload["next"] == "ask_user"
+    assert placeholder.payload.get("missing")
+    assert guessed.ok is False
+    assert guessed.payload["error"] == "UNGROUNDED"
+    assert "起日" in guessed.payload["missing"]
+    assert missing_year.ok is False
+    assert missing_year.payload["next"] == "search_help"
+    assert missing_year.payload.get("options")
+    assert draft.ok and draft.proposal["form_only"] is True
+    assert draft.proposal["body"]["unit_code"] == ""
+    assert draft.proposal["body"]["unit_name"] == ""
+    if other:
+        assert mismatch.ok is False
+        assert mismatch.payload["error"] == "BRANCH_MISMATCH"
+        assert mismatch.payload["next"] == "open_page"
+        assert branch in mismatch.payload["message"]
+
+
+def test_help_nudge_for_unsupported_write_and_short_yes(fake):
+    headers = _token("admin")
+    cid = _new_conversation(headers)
+    fake.rounds = [
+        ("是否要現在建立？", []),
+        ("", [{"name": "search_help", "arguments": {"query": "建立年度"}}]),
+        ("請到排程作業頁按「建立年度」。", []),
+    ]
+    events = _events(_ask(headers, cid, "我想要建立2031年的大修排程。").text)
+    kinds = [e for e, _ in events]
+    assert "reset" in kinds
+    assert any(e == "tool" and d["name"] == "search_help" for e, d in events)
+
+    fake.rounds = [
+        ("是否要現在建立？", []),
+        ("", [{"name": "search_help", "arguments": {"query": "建立年度"}}]),
+        ("請到排程作業頁按「建立年度」。", []),
+    ]
+    events = _events(_ask(headers, cid, "是").text)
+    assert any(e == "tool" and d["name"] == "search_help" for e, d in events)
+
+    tools = allowed_tools({"power.outage.view", "power.outage.edit"})
+    assert _needs_help_tool("是", ("我想要建立2031年的大修排程。", "是"), [], tools)
+    assert not _needs_help_tool("我想在2027年新增一台檢修", ("我想在2027年新增一台檢修",), [], tools)
+    assert not _needs_help_tool("已經建立哪些大修排程年度？", ("已經建立哪些大修排程年度？",), [], tools)

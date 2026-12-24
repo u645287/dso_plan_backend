@@ -66,26 +66,29 @@ async def aunit_catalog() -> dict[str, dict]:
     """unit_id → 機組、電廠、燃料名稱與生效期間（供方塊與差異換成可讀名稱）。"""
     units = await db_manager.aquery(
         """
-        SELECT u.unit_id, u.unit_code, u.unit_name, p.plant_name,
+        SELECT pu.physical_unit_id AS unit_id, pu.physical_code AS unit_code, pu.physical_name AS unit_name,
+               u.unit_id AS virtual_unit_id, u.unit_code AS virtual_unit_code, u.unit_name AS virtual_unit_name,
+               p.plant_name,
                (
                    SELECT f.fuel_name
-                   FROM unit_period up
-                   JOIN fuel f ON f.fuel_id = up.primary_fuel_id
-                   WHERE up.unit_id = u.unit_id
-                   ORDER BY up.effective_from DESC
+                   FROM physical_unit_period pup
+                   JOIN fuel f ON f.fuel_id = pup.primary_fuel_id
+                   WHERE pup.physical_unit_id = pu.physical_unit_id
+                   ORDER BY pup.effective_from DESC
                    LIMIT 1
                ) AS fuel_name
-        FROM unit u
+        FROM physical_unit pu
+        JOIN unit u ON u.unit_id = pu.unit_id
         JOIN plant p ON p.plant_id = u.plant_id
         """
     )
     periods = await db_manager.aquery(
         """
-        SELECT up.unit_id, up.effective_from, up.effective_to, up.status, up.capacity_mw,
-               up.primary_fuel_id, up.secondary_fuel_id, f.fuel_name AS primary_fuel_name
-        FROM unit_period up
-        JOIN fuel f ON f.fuel_id = up.primary_fuel_id
-        ORDER BY up.effective_from
+        SELECT pup.physical_unit_id AS unit_id, pup.effective_from, pup.effective_to, pup.status, pup.capacity_mw,
+               pup.primary_fuel_id, pup.secondary_fuel_id, f.fuel_name AS primary_fuel_name
+        FROM physical_unit_period pup
+        JOIN fuel f ON f.fuel_id = pup.primary_fuel_id
+        ORDER BY pup.effective_from
         """
     )
     out = {u["unit_id"]: {**u, "periods": []} for u in units}

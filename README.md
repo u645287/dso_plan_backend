@@ -1,6 +1,6 @@
 # 計劃組後端
 
-架構規則見倉庫根目錄 `ARCHITECTURE.md`。
+架構規則見本倉庫 [`ARCHITECTURE.md`](ARCHITECTURE.md)。從內網來源機帶來的資料庫傾印，還原步驟見 [`RESTORE_HANDOFF.md`](RESTORE_HANDOFF.md)。傾印檔本身不進 git。
 
 ## 啟動
 

@@ -56,4 +56,7 @@ MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep("035", "035_outage_reserve.py", "大修備轉容量情境、負載風光、門檻與可調整項"),
     MigrationStep("036", "036_drop_reserve_threshold.py", "移除備轉容量門檻期間覆寫"),
     MigrationStep("037", "037_adjust_blocks.py", "調整項改存工作區與 commit 快照"),
+    MigrationStep("038", "038_assistant_sql_views.py", "助理唯讀檢視，供受控 Text-to-SQL"),
+    MigrationStep("039", "039_virtual_physical_units.py", "虛擬機組與實體機組、技術類別，GDIS 只留手動對照"),
+    MigrationStep("040", "040_assistant_sql_views.py", "助理唯讀檢視改為虛擬機組與實體機組"),
 )

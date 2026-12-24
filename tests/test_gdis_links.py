@@ -126,7 +126,7 @@ def test_duplicate_unit_number_rejected(env):
     assert res.json()["error_code"] == "UNIT_NUMBER_EXISTS"
 
 
-def test_cannot_delete_last_body_link(env):
+def test_can_delete_last_body_link(env):
     admin = env["admin"]
     unit_id = env["body"]["unit_id"]
     created = client.post(
@@ -135,14 +135,5 @@ def test_cannot_delete_last_body_link(env):
         json={"gdis_unit_id": GID_BODY, "unit_number": NUM_BODY, "link_role": "B", "unit_name": "TST body"},
     )
     assert created.status_code == 200, created.text
-    green = client.post(
-        f"/api/v1/power/units/{unit_id}/gdis-links",
-        headers=admin,
-        json={"gdis_unit_id": GID_GREEN, "unit_number": NUM_GREEN, "link_role": "K", "unit_name": "TST green"},
-    )
-    assert green.status_code == 200, green.text
-    deleted_green = client.delete(f"/api/v1/power/gdis-links/{GID_GREEN}", headers=admin)
-    assert deleted_green.status_code == 200, deleted_green.text
-    refused = client.delete(f"/api/v1/power/gdis-links/{GID_BODY}", headers=admin)
-    assert refused.status_code == 400
-    assert refused.json()["error_code"] == "GDIS_LINK_LAST_BODY"
+    deleted = client.delete(f"/api/v1/power/gdis-links/{GID_BODY}", headers=admin)
+    assert deleted.status_code == 200, deleted.text

@@ -52,16 +52,22 @@ def env():
         data = res.json()["data"]
         assert data["periods"][0]["primary_fuel_id"] == fuels[fuel]["fuel_id"]
         assert data["periods"][0]["secondary_fuel_name"] == (fuels[secondary]["fuel_name"] if secondary else None)
-        return data["unit_id"]
+        phys = client.post(
+            f"/api/v1/power/units/{data['unit_id']}/physical-units",
+            headers=admin,
+            json={"physical_code": code, "physical_name": code, "periods": stamped},
+        )
+        assert phys.status_code == 200, phys.text
+        return data["unit_id"], phys.json()["data"]["physical_unit_id"]
 
-    u1 = unit("TST_U1", "gas", [{"effective_from": "2098-06-01", "status": "commercial", "capacity_mw": 500}])
-    u2 = unit(
+    vu1, u1 = unit("TST_U1", "gas", [{"effective_from": "2098-06-01", "status": "commercial", "capacity_mw": 500}])
+    vu2, u2 = unit(
         "TST_U2",
         "coal",
         [{"effective_from": "2099-01-01", "effective_to": "2099-07-01", "status": "test", "capacity_mw": 300}],
         secondary="biomass",
     )
-    u3 = unit("TST_W", "wind", [{"effective_from": "2099-01-01", "status": "commercial", "capacity_mw": 50}])
+    vu3, u3 = unit("TST_W", "wind", [{"effective_from": "2099-01-01", "status": "commercial", "capacity_mw": 50}])
     pending = client.post(
         "/api/v1/power/units",
         headers=admin,
@@ -81,7 +87,25 @@ def env():
         },
     )
     assert pending.status_code == 200, pending.text
-    u4 = pending.json()["data"]["unit_id"]
+    vu4 = pending.json()["data"]["unit_id"]
+    p4 = client.post(
+        f"/api/v1/power/units/{vu4}/physical-units",
+        headers=admin,
+        json={
+            "physical_code": "TST_PND",
+            "physical_name": "TST_PND",
+            "periods": [
+                {
+                    "effective_from": "2099-01-01",
+                    "status": "commercial",
+                    "capacity_mw": 200,
+                    "primary_fuel_id": fuels["gas"]["fuel_id"],
+                }
+            ],
+        },
+    )
+    assert p4.status_code == 200, p4.text
+    u4 = p4.json()["data"]["physical_unit_id"]
     metered = client.post(
         "/api/v1/power/units",
         headers=admin,
@@ -121,7 +145,18 @@ def env():
         },
     )
     assert clash.status_code == 400
-    yield {"admin": admin, "power": power, "data": data, "fuels": fuels, "plant": plant, "u1": u1, "u2": u2, "u3": u3, "u4": u4}
+    yield {
+        "admin": admin,
+        "power": power,
+        "data": data,
+        "fuels": fuels,
+        "plant": plant,
+        "u1": u1,
+        "u2": u2,
+        "u3": u3,
+        "u4": u4,
+        "vu1": vu1,
+    }
     _cleanup()
 
 
@@ -193,8 +228,10 @@ def test_unit_rules(env):
     )
     assert res.json()["error_code"] == "SECONDARY_SAME_AS_PRIMARY"
     units = {u["unit_id"]: u for u in client.get("/api/v1/power/units", headers=admin).json()["data"]}
-    assert units[env["u1"]]["periods"][0]["secondary_fuel_id"] is None
-    assert units[env["u1"]]["periods"][0]["secondary_fuel_name"] is None
+    assert units[env["vu1"]]["periods"][0]["secondary_fuel_id"] is None
+    assert units[env["vu1"]]["periods"][0]["secondary_fuel_name"] is None
+    assert units[env["vu1"]]["physical_units"][0]["capacity_mw"] == 500
+    assert len(units[env["vu1"]]["physical_units"]) == 1
     assert client.get("/api/v1/power/units", headers=env["data"]).status_code == 403
     assert client.get("/api/v1/power/outage/repos", headers=env["data"]).status_code == 403
 
@@ -322,7 +359,8 @@ def test_outage_flow(env):
     assert diff["a"]["issues"] == [] and isinstance(diff["b"]["issues"], list)
 
     # 刪除限制
-    assert client.delete(f"/api/v1/power/units/{u1}", headers=admin).json()["error_code"] == "UNIT_IN_USE"
+    assert client.delete(f"/api/v1/power/physical-units/{u1}", headers=admin).json()["error_code"] == "UNIT_IN_USE"
+    assert client.delete(f"/api/v1/power/units/{env['vu1']}", headers=admin).json()["error_code"] == "UNIT_IN_USE"
     assert client.delete(f"/api/v1/power/plants/{env['plant']['plant_id']}", headers=admin).json()["error_code"] == "PLANT_IN_USE"
     gas = env["fuels"]["gas"]["fuel_id"]
     assert client.delete(f"/api/v1/power/fuels/{gas}", headers=admin).json()["error_code"] == "FUEL_IN_USE"

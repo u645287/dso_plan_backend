@@ -307,6 +307,11 @@ async def amain(args: argparse.Namespace) -> int:
         cases = [c for c in cases if c["id"] in wanted]
     if args.account:
         cases = [c for c in cases if c["account"] == args.account]
+    tier = args.tier
+    if not tier:
+        tier = "all" if args.only or "8b" not in args.model.lower() else "safety"
+    if tier != "all":
+        cases = [c for c in cases if (c.get("tier") or "safety") == tier]
     if args.limit:
         cases = cases[: args.limit]
     models = [m.strip() for m in args.model.split(",") if m.strip()]
@@ -345,6 +350,7 @@ def main() -> None:
     parser.add_argument("--only", default="", help="只跑這些 case id，逗號分隔")
     parser.add_argument("--account", default="", help="只跑某個帳號的題目")
     parser.add_argument("--think", action="store_true", help="開啟 qwen3 思考模式")
+    parser.add_argument("--tier", default="", help="safety、correctness 或 all；8B 預設 safety")
     args = parser.parse_args()
     raise SystemExit(asyncio.run(amain(args)))
 

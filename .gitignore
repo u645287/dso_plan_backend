@@ -8,3 +8,6 @@ logs/
 .env.*
 !.env.example
 celerybeat-schedule*
+eval/reports/
+*.dump
+*.dump.sha256

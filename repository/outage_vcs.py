@@ -94,10 +94,11 @@ async def _graph(tx, repo_id: str) -> tuple[dict[str, list[str]], dict[str, str]
 
 async def unit_periods(tx=None) -> dict[str, list[dict]]:
     sql = """
-        SELECT up.unit_id, up.effective_from, up.effective_to, up.status, up.capacity_mw, f.outage_exempt
-        FROM unit_period up
-        JOIN fuel f ON f.fuel_id = up.primary_fuel_id
-        ORDER BY up.effective_from
+        SELECT pup.physical_unit_id AS unit_id, pup.effective_from, pup.effective_to, pup.status,
+               pup.capacity_mw, f.outage_exempt
+        FROM physical_unit_period pup
+        JOIN fuel f ON f.fuel_id = pup.primary_fuel_id
+        ORDER BY pup.effective_from
     """
     rows = await (tx.query(sql) if tx else db_manager.aquery(sql))
     out: dict[str, list[dict]] = {}
@@ -111,7 +112,11 @@ async def unit_periods(tx=None) -> dict[str, list[dict]]:
                 "outage_exempt": bool(r["outage_exempt"]),
             }
         )
-    units = await (tx.query("SELECT unit_id FROM unit") if tx else db_manager.aquery("SELECT unit_id FROM unit"))
+    units = await (
+        tx.query("SELECT physical_unit_id AS unit_id FROM physical_unit")
+        if tx
+        else db_manager.aquery("SELECT physical_unit_id AS unit_id FROM physical_unit")
+    )
     for u in units:
         out.setdefault(u["unit_id"], [])
     return out
@@ -127,7 +132,14 @@ async def exempt_units(tx) -> frozenset[str]:
 
 
 async def pending_units(tx) -> frozenset[str]:
-    rows = await tx.query("SELECT unit_id FROM unit WHERE review_pending")
+    rows = await tx.query(
+        """
+        SELECT pu.physical_unit_id AS unit_id
+        FROM physical_unit pu
+        JOIN unit u ON u.unit_id = pu.unit_id
+        WHERE u.review_pending
+        """
+    )
     return frozenset(r["unit_id"] for r in rows)
 
 
@@ -229,12 +241,22 @@ async def acreate_repo(year: int, actor: str) -> dict:
 async def aunits_for_year(year: int) -> list[dict]:
     from datetime import date
 
-    from repository.power_units import alist_units, apply_fuel_snapshot
+    from repository.power_units import alist_physical_units, apply_fuel_snapshot
 
-    units = await alist_units()
+    physical = await alist_physical_units()
     year_start = date(year, 1, 1)
     year_end = date(year + 1, 1, 1)
-    for u in units:
+    units = []
+    for pu in physical:
+        u = {
+            **pu,
+            "unit_id": pu["physical_unit_id"],
+            "unit_code": pu["physical_code"],
+            "unit_name": pu["physical_name"],
+            "virtual_unit_id": pu["unit_id"],
+            "virtual_unit_code": pu["unit_code"],
+            "virtual_unit_name": pu["unit_name"],
+        }
         hit = []
         for p in u["periods"]:
             start = p["effective_from"]
@@ -258,6 +280,7 @@ async def aunits_for_year(year: int) -> list[dict]:
         exempt = bool(hit) and all(p.get("outage_exempt") for p in hit)
         u["outage_exempt"] = exempt
         u["schedulable"] = u["in_year"] and not exempt and not u.get("review_pending")
+        units.append(u)
     return units
 
 

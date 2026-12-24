@@ -39,6 +39,15 @@ class UnitPeriod(StrictModel):
     effective_from: DateStr
     effective_to: Optional[DateStr] = None
     status: Literal["test", "commercial"]
+    capacity_mw: Optional[float] = Field(None, gt=0, le=100000)
+    primary_fuel_id: Id
+    secondary_fuel_id: Optional[Id] = None
+
+
+class PhysicalPeriod(StrictModel):
+    effective_from: DateStr
+    effective_to: Optional[DateStr] = None
+    status: Literal["test", "commercial"]
     capacity_mw: float = Field(gt=0, le=100000)
     primary_fuel_id: Id
     secondary_fuel_id: Optional[Id] = None
@@ -52,13 +61,23 @@ class UnitBody(StrictModel):
     review_pending: bool = False
     review_note: Optional[str] = Field(None, max_length=500)
     sort_order: int = 0
+    tech_type_id: Optional[Id] = None
     elec_ids: list[str] = []
     periods: list[UnitPeriod] = []
 
 
-class GdisImportConfirm(StrictModel):
-    batch_id: Id
-    clear_demo: bool = True
+class PhysicalUnitBody(StrictModel):
+    physical_code: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    physical_name: str = Field(min_length=1, max_length=64)
+    tech_type_id: Optional[Id] = None
+    sort_order: int = 0
+    periods: list[PhysicalPeriod] = []
+
+
+class TechTypeBody(StrictModel):
+    type_code: str = Field(pattern=r"^[a-z][a-z0-9_]{1,31}$")
+    type_name: str = Field(min_length=1, max_length=64)
+    sort_order: int = 0
 
 
 class GdisLinkCreate(StrictModel):

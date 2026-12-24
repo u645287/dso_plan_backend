@@ -74,13 +74,26 @@ class Settings(BaseSettings):
     OLLAMA_NUM_CTX: int = 8192
     OLLAMA_KEEP_ALIVE: str = "30m"
     OLLAMA_THINK: bool = False
+    OLLAMA_EMBED_MODEL: str = "nomic-embed-text"
     ASSISTANT_ENABLED: bool = True
+    ASSISTANT_SQL_TIMEOUT_MS: int = 5000
     ASSISTANT_MAX_TOOL_ROUNDS: int = 4
     ASSISTANT_MAX_ROWS: int = 50
     ASSISTANT_HISTORY_TURNS: int = 6
     ASSISTANT_TIMEOUT_SEC: int = 120
     ASSISTANT_CONCURRENCY: int = 1
     ASSISTANT_RETENTION_DAYS: int = 180
+
+    GDIS_HOST: str = ""
+    GDIS_PORT: int = 1433
+    GDIS_DB: str = ""
+    GDIS_USER: str = ""
+    GDIS_PASSWORD: str = ""
+    GDIS_UNIT_TABLE: str = "T_Units"
+    GDIS_COL_UNIT_ID: str = "UnitID"
+    GDIS_COL_UNIT_NUMBER: str = "UnitNumber"
+    GDIS_COL_UNIT_NAME: str = "UnitName"
+    GDIS_COL_STATUS: str = "UnitStatus"
 
     @field_validator("APP_ROLE", mode="before")
     @classmethod

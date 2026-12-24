@@ -179,6 +179,18 @@ class DatabaseManager:
                 await conn.rollback()
                 raise
 
+    async def aquery_readonly(self, sql: str, timeout_ms: int = 5000) -> List[dict]:
+        """在唯讀交易中執行已通過守衛的查詢。timeout_ms 只接受正整數。"""
+        timeout = max(int(timeout_ms), 1)
+        engine = self._ensure_async_engine()
+        async with engine.connect() as conn:
+            await conn.execute(text("SET TRANSACTION READ ONLY"))
+            await conn.execute(text(f"SET LOCAL statement_timeout = {timeout}"))
+            result = await conn.execute(self._stmt(sql))
+            rows = self._rows_from_result(result)
+            await conn.rollback()
+            return rows
+
     async def aping(self) -> bool:
         try:
             await self.aquery("SELECT 1 AS ok")

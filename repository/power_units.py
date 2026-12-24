@@ -26,7 +26,8 @@ def _period_out(row: dict) -> dict:
     }
     if "status" in row:
         out["status"] = row["status"]
-        out["capacity_mw"] = float(row["capacity_mw"])
+        if row.get("capacity_mw") is not None:
+            out["capacity_mw"] = float(row["capacity_mw"])
     if "primary_fuel_id" in row:
         out["primary_fuel_id"] = row["primary_fuel_id"]
         out["secondary_fuel_id"] = row.get("secondary_fuel_id")
@@ -99,7 +100,10 @@ async def alist_fuels() -> list[dict]:
         f"""
         SELECT {_FUEL_COLS},
                (SELECT count(DISTINCT up.unit_id) FROM unit_period up
-                WHERE up.primary_fuel_id = f.fuel_id OR up.secondary_fuel_id = f.fuel_id) AS unit_count
+                WHERE up.primary_fuel_id = f.fuel_id OR up.secondary_fuel_id = f.fuel_id)
+             + (SELECT count(DISTINCT pu.unit_id) FROM physical_unit_period pup
+                JOIN physical_unit pu ON pu.physical_unit_id = pup.physical_unit_id
+                WHERE pup.primary_fuel_id = f.fuel_id OR pup.secondary_fuel_id = f.fuel_id) AS unit_count
         FROM fuel f
         ORDER BY stack_order, fuel_code
         """
@@ -154,6 +158,9 @@ async def adelete_fuel(fuel_id: str) -> dict:
         used = await tx.query(
             """
             SELECT 1 FROM unit_period
+            WHERE primary_fuel_id = :id OR secondary_fuel_id = :id
+            UNION ALL
+            SELECT 1 FROM physical_unit_period
             WHERE primary_fuel_id = :id OR secondary_fuel_id = :id
             LIMIT 1
             """,
@@ -211,7 +218,16 @@ async def _units_outside_plant(tx, plant_id: str, plant_periods: list[dict]) -> 
             "SELECT effective_from, effective_to FROM unit_period WHERE unit_id = :id",
             {"id": u["unit_id"]},
         )
-        if not _within(rows, plant_periods):
+        physical = await tx.query(
+            """
+            SELECT pup.effective_from, pup.effective_to
+            FROM physical_unit pu
+            JOIN physical_unit_period pup ON pup.physical_unit_id = pu.physical_unit_id
+            WHERE pu.unit_id = :id
+            """,
+            {"id": u["unit_id"]},
+        )
+        if not _within(rows, plant_periods) or not _within(physical, plant_periods):
             bad.append(f"{u['unit_code']} {u['unit_name']}")
     return bad
 
@@ -302,10 +318,12 @@ class PeriodConflict(ValueError):
 
 _UNIT_SQL = """
 SELECT u.unit_id, u.unit_code, u.unit_name, u.sort_order, u.plant_id,
-       u.ownership, u.review_pending, u.review_note,
+       u.ownership, u.review_pending, u.review_note, u.tech_type_id,
+       tt.type_code AS tech_type_code, tt.type_name AS tech_type_name,
        p.plant_code, p.plant_name, p.ownership AS plant_ownership, p.sort_order AS plant_sort
 FROM unit u
 JOIN plant p ON p.plant_id = u.plant_id
+LEFT JOIN unit_tech_type tt ON tt.tech_type_id = u.tech_type_id
 """
 
 _PERIOD_SQL = """
@@ -361,6 +379,7 @@ async def alist_units(unit_id: Optional[str] = None) -> list[dict]:
         u["elec_ids"] = meters_by.get(u["unit_id"], [])
         u["gdis_links"] = links_by.get(u["unit_id"], [])
         apply_fuel_snapshot(u, display_period(rows, today))
+    await _attach_physical_units(units, today)
     return units
 
 
@@ -469,11 +488,6 @@ async def aupdate_gdis_link(gdis_unit_id: int, data: dict) -> dict:
         await _ensure_unit(tx, payload["unit_id"])
         await _assert_link_unique(tx, gdis_unit_id, payload["unit_number"], creating=False)
         old_unit_id = current[0]["unit_id"]
-        old_role = current[0]["link_role"]
-        moving = old_unit_id != payload["unit_id"]
-        losing_body = old_role in BODY_ROLES and (moving or payload["link_role"] not in BODY_ROLES)
-        if old_unit_id and losing_body and await _body_link_count(tx, old_unit_id, gdis_unit_id) == 0:
-            raise ValueError("GDIS_LINK_LAST_BODY")
         await tx.execute(
             """
             UPDATE gdis_unit_link
@@ -504,9 +518,6 @@ async def adelete_gdis_link(gdis_unit_id: int) -> dict:
         if not current:
             raise ValueError("GDIS_LINK_NOT_FOUND")
         row = current[0]
-        if row["unit_id"] and row["link_role"] in BODY_ROLES:
-            if await _body_link_count(tx, row["unit_id"], gdis_unit_id) == 0:
-                raise ValueError("GDIS_LINK_LAST_BODY")
         await tx.execute("DELETE FROM gdis_unit_link WHERE gdis_unit_id = :id", {"id": gdis_unit_id})
         unit_id = row["unit_id"]
     if unit_id:
@@ -549,6 +560,13 @@ async def _replace_unit_meters(tx, unit_id: str, meters: list[str]) -> None:
 async def _validate_unit(tx, data: dict) -> None:
     check_periods(data["periods"])
     fuel_ids: list[str] = []
+    if data.get("tech_type_id"):
+        found = await tx.query(
+            "SELECT 1 FROM unit_tech_type WHERE tech_type_id = :id",
+            {"id": data["tech_type_id"]},
+        )
+        if not found:
+            raise ValueError("TECH_TYPE_NOT_FOUND")
     for period in data["periods"]:
         primary = period.get("primary_fuel_id")
         if not primary:
@@ -591,7 +609,7 @@ async def _replace_unit_periods(tx, unit_id: str, data: dict) -> None:
                 "f": as_date(p["effective_from"]),
                 "t": as_date(p.get("effective_to")),
                 "s": p["status"],
-                "c": p["capacity_mw"],
+                "c": p.get("capacity_mw"),
                 "pf": p["primary_fuel_id"],
                 "sf": p.get("secondary_fuel_id"),
             },
@@ -613,6 +631,7 @@ _UNIT_FIELDS = (
     "review_pending",
     "review_note",
     "sort_order",
+    "tech_type_id",
 )
 
 
@@ -626,10 +645,10 @@ async def acreate_unit(data: dict) -> dict:
         row = await tx.execute_returning(
             """
             INSERT INTO unit (
-                plant_id, unit_code, unit_name, ownership, review_pending, review_note, sort_order
+                plant_id, unit_code, unit_name, ownership, review_pending, review_note, sort_order, tech_type_id
             )
             VALUES (
-                :plant_id, :unit_code, :unit_name, :ownership, :review_pending, :review_note, :sort_order
+                :plant_id, :unit_code, :unit_name, :ownership, :review_pending, :review_note, :sort_order, :tech_type_id
             )
             RETURNING unit_id
             """,
@@ -652,7 +671,7 @@ async def aupdate_unit(unit_id: str, data: dict) -> dict:
             UPDATE unit SET plant_id = :plant_id, unit_name = :unit_name,
                 ownership = :ownership,
                 review_pending = :review_pending, review_note = :review_note,
-                sort_order = :sort_order, updated_at = now()
+                sort_order = :sort_order, tech_type_id = :tech_type_id, updated_at = now()
             WHERE unit_id = :unit_id
             """,
             {**{k: data.get(k) for k in _UNIT_FIELDS if k != "unit_code"}, "unit_id": unit_id},
@@ -667,7 +686,311 @@ async def adelete_unit(unit_id: str) -> dict[str, Any]:
         rows = await tx.query("SELECT unit_code FROM unit WHERE unit_id = :id FOR UPDATE", {"id": unit_id})
         if not rows:
             raise ValueError("UNIT_NOT_FOUND")
-        probe = [{"unit_id": unit_id}]
+        physical_ids = await tx.query(
+            "SELECT physical_unit_id FROM physical_unit WHERE unit_id = :id",
+            {"id": unit_id},
+        )
+        probes = [[{"unit_id": unit_id}]] + [[{"unit_id": r["physical_unit_id"]}] for r in physical_ids]
+        used = None
+        for probe in probes:
+            used = await tx.query(
+                """
+                SELECT 1 FROM outage_commit WHERE snapshot->'blocks' @> :probe::jsonb
+                UNION ALL
+                SELECT 1 FROM outage_workspace WHERE blocks @> :probe::jsonb
+                LIMIT 1
+                """,
+                {"probe": probe},
+            )
+            if used:
+                break
+        if used:
+            raise ValueError("UNIT_IN_USE")
+        await tx.execute("DELETE FROM unit WHERE unit_id = :id", {"id": unit_id})
+        return rows[0]
+
+
+# ---------- 技術類別 ----------
+
+
+async def alist_tech_types() -> list[dict]:
+    rows = await db_manager.aquery(
+        """
+        SELECT tech_type_id, type_code, type_name, sort_order,
+               (SELECT count(*) FROM unit u WHERE u.tech_type_id = t.tech_type_id)
+             + (SELECT count(*) FROM physical_unit p WHERE p.tech_type_id = t.tech_type_id) AS use_count
+        FROM unit_tech_type t
+        ORDER BY sort_order, type_code
+        """
+    )
+    for r in rows:
+        r["use_count"] = int(r["use_count"])
+    return rows
+
+
+async def acreate_tech_type(data: dict) -> dict:
+    exists = await db_manager.aquery(
+        "SELECT 1 FROM unit_tech_type WHERE type_code = :c", {"c": data["type_code"]}
+    )
+    if exists:
+        raise ValueError("TECH_TYPE_EXISTS")
+    return await db_manager.aexecute_returning(
+        """
+        INSERT INTO unit_tech_type (type_code, type_name, sort_order)
+        VALUES (:type_code, :type_name, :sort_order)
+        RETURNING tech_type_id, type_code, type_name, sort_order
+        """,
+        data,
+    )
+
+
+async def aupdate_tech_type(tech_type_id: int, data: dict) -> dict:
+    row = await db_manager.aexecute_returning(
+        """
+        UPDATE unit_tech_type
+        SET type_name = :type_name, sort_order = :sort_order, updated_at = now()
+        WHERE tech_type_id = :id
+        RETURNING tech_type_id, type_code, type_name, sort_order
+        """,
+        {**data, "id": tech_type_id},
+    )
+    if not row:
+        raise ValueError("TECH_TYPE_NOT_FOUND")
+    return row
+
+
+async def adelete_tech_type(tech_type_id: int) -> dict:
+    async with db_manager.atransaction() as tx:
+        rows = await tx.query(
+            "SELECT type_code FROM unit_tech_type WHERE tech_type_id = :id FOR UPDATE",
+            {"id": tech_type_id},
+        )
+        if not rows:
+            raise ValueError("TECH_TYPE_NOT_FOUND")
+        used = await tx.query(
+            """
+            SELECT 1 FROM unit WHERE tech_type_id = :id
+            UNION ALL
+            SELECT 1 FROM physical_unit WHERE tech_type_id = :id
+            LIMIT 1
+            """,
+            {"id": tech_type_id},
+        )
+        if used:
+            raise ValueError("TECH_TYPE_IN_USE")
+        await tx.execute("DELETE FROM unit_tech_type WHERE tech_type_id = :id", {"id": tech_type_id})
+        return rows[0]
+
+
+# ---------- 實體機組 ----------
+
+
+_PHYSICAL_SQL = """
+SELECT pu.physical_unit_id, pu.unit_id, pu.physical_code, pu.physical_name, pu.sort_order,
+       pu.tech_type_id, tt.type_code AS tech_type_code, tt.type_name AS tech_type_name,
+       u.unit_code, u.unit_name, u.review_pending, u.plant_id,
+       p.plant_code, p.plant_name, p.sort_order AS plant_sort
+FROM physical_unit pu
+JOIN unit u ON u.unit_id = pu.unit_id
+JOIN plant p ON p.plant_id = u.plant_id
+LEFT JOIN unit_tech_type tt ON tt.tech_type_id = pu.tech_type_id
+"""
+
+_PHYSICAL_PERIOD_SQL = """
+SELECT pup.physical_unit_id, pup.effective_from, pup.effective_to, pup.status, pup.capacity_mw,
+       pup.primary_fuel_id, pup.secondary_fuel_id,
+       f.fuel_code AS primary_fuel_code, f.fuel_name AS primary_fuel_name, f.stack_order,
+       f.light_color, f.light_opacity, f.hatched, f.outage_exempt,
+       sf.fuel_name AS secondary_fuel_name
+FROM physical_unit_period pup
+JOIN fuel f ON f.fuel_id = pup.primary_fuel_id
+LEFT JOIN fuel sf ON sf.fuel_id = pup.secondary_fuel_id
+"""
+
+
+def _sum_capacity(physical_units: list[dict], day: date) -> Optional[float]:
+    total = 0.0
+    found = False
+    for pu in physical_units:
+        period = display_period(pu.get("periods") or [], day)
+        if period and period.get("capacity_mw") is not None:
+            start = as_date(period["effective_from"])
+            end = as_date(period.get("effective_to")) or FAR_FUTURE
+            if start <= day < end:
+                total += float(period["capacity_mw"])
+                found = True
+    return round(total, 2) if found else None
+
+
+async def alist_physical_units(unit_id: Optional[int] = None, physical_unit_id: Optional[int] = None) -> list[dict]:
+    where = []
+    params: dict = {}
+    if unit_id:
+        where.append("pu.unit_id = :uid")
+        params["uid"] = unit_id
+    if physical_unit_id:
+        where.append("pu.physical_unit_id = :pid")
+        params["pid"] = physical_unit_id
+    clause = ("WHERE " + " AND ".join(where)) if where else ""
+    rows = await db_manager.aquery(
+        f"{_PHYSICAL_SQL} {clause} ORDER BY p.sort_order, u.unit_code, pu.sort_order, pu.physical_code",
+        params or None,
+    )
+    periods = await db_manager.aquery(f"{_PHYSICAL_PERIOD_SQL} ORDER BY pup.effective_from")
+    by: dict = {}
+    for r in periods:
+        by.setdefault(r["physical_unit_id"], []).append(_period_out(r))
+    today = date.today()
+    for row in rows:
+        row["periods"] = by.get(row["physical_unit_id"], [])
+        apply_fuel_snapshot(row, display_period(row["periods"], today))
+        period = display_period(row["periods"], today)
+        row["capacity_mw"] = float(period["capacity_mw"]) if period and period.get("capacity_mw") is not None else None
+    return rows
+
+
+async def _attach_physical_units(units: list[dict], today: date) -> None:
+    physical = await alist_physical_units()
+    by: dict = {}
+    for row in physical:
+        by.setdefault(row["unit_id"], []).append(row)
+    for unit in units:
+        kids = by.get(unit["unit_id"], [])
+        unit["physical_units"] = kids
+        unit["capacity_mw"] = _sum_capacity(kids, today)
+
+
+async def _validate_physical(tx, unit_id: int, data: dict) -> None:
+    await _ensure_unit(tx, unit_id)
+    check_periods(data["periods"])
+    if data.get("tech_type_id"):
+        found = await tx.query(
+            "SELECT 1 FROM unit_tech_type WHERE tech_type_id = :id",
+            {"id": data["tech_type_id"]},
+        )
+        if not found:
+            raise ValueError("TECH_TYPE_NOT_FOUND")
+    fuel_ids: list = []
+    for period in data["periods"]:
+        if period.get("capacity_mw") is None:
+            raise ValueError("PERIOD_CAPACITY_REQUIRED")
+        primary = period.get("primary_fuel_id")
+        if not primary:
+            raise ValueError("PERIOD_FUEL_REQUIRED")
+        secondary = period.get("secondary_fuel_id")
+        if secondary and secondary == primary:
+            raise ValueError("SECONDARY_SAME_AS_PRIMARY")
+        fuel_ids.append(primary)
+        if secondary:
+            fuel_ids.append(secondary)
+    unique = list(dict.fromkeys(fuel_ids))
+    if unique:
+        rows = await tx.query(
+            "SELECT fuel_id FROM fuel WHERE fuel_id = ANY(string_to_array(:ids, ',')::bigint[])",
+            {"ids": ",".join(str(x) for x in unique)},
+        )
+        if len(rows) != len(unique):
+            raise ValueError("FUEL_NOT_FOUND")
+    plant = await tx.query("SELECT plant_id FROM unit WHERE unit_id = :id", {"id": unit_id})
+    plant_periods = await _plant_periods(tx, plant[0]["plant_id"])
+    if not _within(data["periods"], plant_periods):
+        raise ValueError("UNIT_OUT_OF_PLANT")
+
+
+async def _replace_physical_periods(tx, physical_unit_id: int, data: dict) -> None:
+    await tx.execute(
+        "DELETE FROM physical_unit_period WHERE physical_unit_id = :id",
+        {"id": physical_unit_id},
+    )
+    for p in data["periods"]:
+        await tx.execute(
+            """
+            INSERT INTO physical_unit_period (
+                physical_unit_id, effective_from, effective_to, status, capacity_mw,
+                primary_fuel_id, secondary_fuel_id
+            )
+            VALUES (:u, :f, :t, :s, :c, :pf, :sf)
+            """,
+            {
+                "u": physical_unit_id,
+                "f": as_date(p["effective_from"]),
+                "t": as_date(p.get("effective_to")),
+                "s": p["status"],
+                "c": p["capacity_mw"],
+                "pf": p["primary_fuel_id"],
+                "sf": p.get("secondary_fuel_id"),
+            },
+        )
+
+
+async def acreate_physical_unit(unit_id: int, data: dict) -> dict:
+    async with db_manager.atransaction() as tx:
+        exists = await tx.query(
+            "SELECT 1 FROM physical_unit WHERE physical_code = :c",
+            {"c": data["physical_code"]},
+        )
+        if exists:
+            raise ValueError("PHYSICAL_EXISTS")
+        await _validate_physical(tx, unit_id, data)
+        row = await tx.execute_returning(
+            """
+            INSERT INTO physical_unit (unit_id, physical_code, physical_name, tech_type_id, sort_order)
+            VALUES (:unit_id, :physical_code, :physical_name, :tech_type_id, :sort_order)
+            RETURNING physical_unit_id
+            """,
+            {
+                "unit_id": unit_id,
+                "physical_code": data["physical_code"],
+                "physical_name": data["physical_name"],
+                "tech_type_id": data.get("tech_type_id"),
+                "sort_order": data.get("sort_order") or 0,
+            },
+        )
+        await _replace_physical_periods(tx, row["physical_unit_id"], data)
+    found = await alist_physical_units(physical_unit_id=row["physical_unit_id"])
+    return found[0]
+
+
+async def aupdate_physical_unit(physical_unit_id: int, data: dict) -> dict:
+    async with db_manager.atransaction() as tx:
+        current = await tx.query(
+            "SELECT unit_id FROM physical_unit WHERE physical_unit_id = :id FOR UPDATE",
+            {"id": physical_unit_id},
+        )
+        if not current:
+            raise ValueError("PHYSICAL_NOT_FOUND")
+        await _validate_physical(tx, current[0]["unit_id"], data)
+        await tx.execute(
+            """
+            UPDATE physical_unit
+            SET physical_name = :physical_name, tech_type_id = :tech_type_id,
+                sort_order = :sort_order, updated_at = now()
+            WHERE physical_unit_id = :id
+            """,
+            {
+                "physical_name": data["physical_name"],
+                "tech_type_id": data.get("tech_type_id"),
+                "sort_order": data.get("sort_order") or 0,
+                "id": physical_unit_id,
+            },
+        )
+        await _replace_physical_periods(tx, physical_unit_id, data)
+    found = await alist_physical_units(physical_unit_id=physical_unit_id)
+    return found[0]
+
+
+async def adelete_physical_unit(physical_unit_id: int) -> dict:
+    async with db_manager.atransaction() as tx:
+        rows = await tx.query(
+            """
+            SELECT physical_unit_id, physical_code, unit_id
+            FROM physical_unit WHERE physical_unit_id = :id FOR UPDATE
+            """,
+            {"id": physical_unit_id},
+        )
+        if not rows:
+            raise ValueError("PHYSICAL_NOT_FOUND")
+        probe = [{"unit_id": physical_unit_id}]
         used = await tx.query(
             """
             SELECT 1 FROM outage_commit WHERE snapshot->'blocks' @> :probe::jsonb
@@ -679,5 +1002,8 @@ async def adelete_unit(unit_id: str) -> dict[str, Any]:
         )
         if used:
             raise ValueError("UNIT_IN_USE")
-        await tx.execute("DELETE FROM unit WHERE unit_id = :id", {"id": unit_id})
+        await tx.execute(
+            "DELETE FROM physical_unit WHERE physical_unit_id = :id",
+            {"id": physical_unit_id},
+        )
         return rows[0]

@@ -1,20 +1,20 @@
-from typing import Annotated, Optional
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Path, Request, UploadFile
+from fastapi import APIRouter, Depends, Path, Request
 
 from api_response import ApiError, ok
 from config import get_settings
 from dependencies.auth import require_permission
 from repository import audit as audit_repo
-from repository import gdis_import as gdis_import
-from repository import gdis_store
+from repository import gdis_query
 from repository import power_units as repo
 from schemas.power_schemas import (
     FuelBody,
-    GdisImportConfirm,
     GdisLinkCreate,
     GdisLinkUpdate,
+    PhysicalUnitBody,
     PlantBody,
+    TechTypeBody,
     UnitBody,
 )
 
@@ -43,15 +43,6 @@ _ERRORS = {
     "PERIOD_RANGE_INVALID": (400, "生效迄日必須晚於起日（迄日不含當日）"),
     "PERIOD_OVERLAP": (400, "生效期間彼此不可重疊"),
     "INVALID_DATE": (400, "日期格式錯誤"),
-    "XLSX_INVALID": (400, "無法讀取 Excel 檔"),
-    "XLSX_EMPTY": (400, "Excel 沒有資料"),
-    "XLSX_NO_SHEET": (400, "Excel 沒有工作表"),
-    "JOIN_EMPTY": (400, "JOIN 檔沒有機組登錄"),
-    "JOIN_COLUMNS": (400, "JOIN 檔缺少必要欄位"),
-    "AID_COLUMNS": (400, "輔助清冊缺少必要欄位"),
-    "BATCH_NOT_FOUND": (404, "找不到這次匯入預覽"),
-    "BATCH_COMMITTED": (400, "這次預覽已經寫入"),
-    "DEMO_IN_USE": (400, "示範機組已出現在大修排程中，無法自動清除"),
     "PLANT_CODE_INVALID": (400, "電廠代碼格式錯誤"),
     "UNIT_CODE_INVALID": (400, "機組代碼格式錯誤"),
     "GDIS_UNIT_ID_INVALID": (400, "GDIS UnitID 格式錯誤"),
@@ -60,7 +51,14 @@ _ERRORS = {
     "UNIT_NUMBER_INVALID": (400, "UNIT_NUMBER 格式錯誤"),
     "UNIT_NUMBER_EXISTS": (400, "UNIT_NUMBER 已被其他對照使用"),
     "LINK_ROLE_INVALID": (400, "對照角色只能是本體、複循環組件、用電或小額綠電"),
-    "GDIS_LINK_LAST_BODY": (400, "不能刪除或移走該機組最後一筆本體對照"),
+    "TECH_TYPE_EXISTS": (400, "技術類別代碼已存在"),
+    "TECH_TYPE_NOT_FOUND": (404, "技術類別不存在"),
+    "TECH_TYPE_IN_USE": (400, "仍有機組使用此技術類別，無法刪除"),
+    "PHYSICAL_EXISTS": (400, "實體機組代碼已存在"),
+    "PHYSICAL_NOT_FOUND": (404, "實體機組不存在"),
+    "PERIOD_CAPACITY_REQUIRED": (400, "實體機組每段生效期間都要填容量"),
+    "GDIS_CONFIG_INVALID": (400, "GDIS 資料表或欄名設定無效"),
+    "GDIS_DRIVER_MISSING": (500, "尚未安裝 GDIS SQL Server 驅動"),
 }
 
 
@@ -162,6 +160,63 @@ async def delete_plant(plant_id: IdPath, request: Request, user: dict = Depends(
     return ok(None, "電廠已刪除")
 
 
+@router.get("/power/tech-types")
+async def list_tech_types(user: dict = Depends(require_permission(_PERM))):
+    return ok(await repo.alist_tech_types())
+
+
+@router.post("/power/tech-types")
+async def create_tech_type(body: TechTypeBody, request: Request, user: dict = Depends(require_permission(_PERM))):
+    try:
+        row = await repo.acreate_tech_type(body.model_dump())
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "tech_type_create", body.type_code, request)
+    return ok(row, "技術類別已建立")
+
+
+@router.patch("/power/tech-types/{tech_type_id}")
+async def update_tech_type(
+    tech_type_id: IdPath, body: TechTypeBody, request: Request, user: dict = Depends(require_permission(_PERM))
+):
+    data = body.model_dump()
+    data.pop("type_code")
+    try:
+        row = await repo.aupdate_tech_type(tech_type_id, data)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "tech_type_update", body.type_code, request)
+    return ok(row, "技術類別已更新")
+
+
+@router.delete("/power/tech-types/{tech_type_id}")
+async def delete_tech_type(
+    tech_type_id: IdPath, request: Request, user: dict = Depends(require_permission(_PERM))
+):
+    try:
+        row = await repo.adelete_tech_type(tech_type_id)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "tech_type_delete", row["type_code"], request)
+    return ok(None, "技術類別已刪除")
+
+
+@router.get("/power/gdis/unregistered")
+async def gdis_unregistered_status(user: dict = Depends(require_permission(_PERM))):
+    status = gdis_query.gdis_status()
+    return ok({**status, "connected": False, "reason": None if status["configured"] else "GDIS_NOT_CONFIGURED", "items": []})
+
+
+@router.post("/power/gdis/unregistered/refresh")
+async def gdis_unregistered_refresh(request: Request, user: dict = Depends(require_permission(_PERM))):
+    try:
+        data = await gdis_query.alist_unregistered()
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "gdis_unregistered_refresh", data.get("reason") or "ok", request)
+    return ok(data, "已重查未註冊清單" if data.get("connected") else "尚未取得 GDIS 清單")
+
+
 @router.get("/power/units")
 async def list_units(user: dict = Depends(require_permission(_PERM))):
     return ok(await repo.alist_units())
@@ -235,62 +290,46 @@ async def delete_gdis_link(
     return ok(row, "GDIS 對照已刪除")
 
 
-def _preview_summary(payload: dict) -> dict:
-    return {
-        "baseline": payload["baseline"],
-        "join_count": payload["join_count"],
-        "own_link_count": payload["own_link_count"],
-        "plant_count": payload["plant_count"],
-        "unit_count": payload["unit_count"],
-        "review_count": payload["review_count"],
-        "plants": payload["plants"],
-        "units": [
-            {
-                "unit_code": u["unit_code"],
-                "unit_name": u["unit_name"],
-                "plant_code": u["plant_code"],
-                "fuel_code": u["fuel_code"],
-                "review_pending": u["review_pending"],
-                "review_reasons": u["review_reasons"],
-                "capacity_mw": u["capacity_mw"],
-                "periods": u["periods"],
-            }
-            for u in payload["units"]
-        ],
-        "reviews": payload["reviews"],
-        "unmatched": payload.get("unmatched") or [],
-        "unmatched_count": payload.get("unmatched_count") or 0,
-        "factory_maps": payload["factory_maps"],
-    }
+@router.get("/power/units/{unit_id}/physical-units")
+async def list_physical_units(unit_id: IdPath, user: dict = Depends(require_permission(_PERM))):
+    return ok(await repo.alist_physical_units(unit_id=unit_id))
 
 
-@router.post("/power/gdis/preview")
-async def preview_gdis_import(
+@router.post("/power/units/{unit_id}/physical-units")
+async def create_physical_unit(
+    unit_id: IdPath, body: PhysicalUnitBody, request: Request, user: dict = Depends(require_permission(_PERM))
+):
+    try:
+        row = await repo.acreate_physical_unit(unit_id, body.model_dump())
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "physical_unit_create", body.physical_code, request)
+    return ok(row, "實體機組已建立")
+
+
+@router.patch("/power/physical-units/{physical_unit_id}")
+async def update_physical_unit(
+    physical_unit_id: IdPath,
+    body: PhysicalUnitBody,
     request: Request,
     user: dict = Depends(require_permission(_PERM)),
-    join_file: UploadFile = File(...),
-    aid_file: Optional[UploadFile] = File(None),
 ):
     try:
-        join_rows = gdis_import.parse_join_bytes(await join_file.read())
-        aid = gdis_import.parse_aid_bytes(await aid_file.read()) if aid_file and aid_file.filename else {}
-        payload = gdis_import.build_preview(join_rows, aid)
-        await gdis_store.seed_catalog()
-        batch_id = await gdis_store.save_preview(user["account"], payload)
+        row = await repo.aupdate_physical_unit(physical_unit_id, body.model_dump())
     except ValueError as exc:
         _raise(exc)
-    await _audit(user, "gdis_preview", batch_id, request)
-    return ok({"batch_id": batch_id, **_preview_summary(payload)}, "已產生匯入預覽")
+    await _audit(user, "physical_unit_update", body.physical_code, request)
+    return ok(row, "實體機組已更新")
 
 
-@router.post("/power/gdis/commit")
-async def commit_gdis_import(
-    body: GdisImportConfirm, request: Request, user: dict = Depends(require_permission(_PERM))
+@router.delete("/power/physical-units/{physical_unit_id}")
+async def delete_physical_unit(
+    physical_unit_id: IdPath, request: Request, user: dict = Depends(require_permission(_PERM))
 ):
     try:
-        result = await gdis_store.commit_preview(body.batch_id, body.clear_demo)
+        row = await repo.adelete_physical_unit(physical_unit_id)
     except ValueError as exc:
         _raise(exc)
-    await _audit(user, "gdis_commit", body.batch_id, request)
-    return ok(result, "GDIS 機組主檔已寫入")
+    await _audit(user, "physical_unit_delete", row["physical_code"], request)
+    return ok(None, "實體機組已刪除")
 

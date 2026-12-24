@@ -201,12 +201,29 @@ async def adelete_scenario(year: int, scenario_id: int) -> None:
 
 
 async def _pending_ids() -> frozenset:
-    rows = await db_manager.aquery("SELECT unit_id FROM unit WHERE review_pending")
+    rows = await db_manager.aquery(
+        """
+        SELECT pu.physical_unit_id AS unit_id
+        FROM physical_unit pu
+        JOIN unit u ON u.unit_id = pu.unit_id
+        WHERE u.review_pending
+        """
+    )
     return frozenset(r["unit_id"] for r in rows)
 
 
 async def _unit_names() -> dict:
-    rows = await db_manager.aquery("SELECT unit_id, unit_name FROM unit")
+    rows = await db_manager.aquery(
+        """
+        SELECT pu.physical_unit_id AS unit_id,
+               CASE
+                 WHEN pu.physical_name = u.unit_name THEN u.unit_name
+                 ELSE u.unit_name || ' · ' || pu.physical_name
+               END AS unit_name
+        FROM physical_unit pu
+        JOIN unit u ON u.unit_id = pu.unit_id
+        """
+    )
     return {r["unit_id"]: r["unit_name"] for r in rows}
 
 

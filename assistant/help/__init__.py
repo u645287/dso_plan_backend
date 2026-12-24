@@ -1,9 +1,11 @@
-"""操作說明檢索：讀 assistant/help/*.md，依權限過濾後用字詞重疊計分。"""
+"""操作說明檢索：讀 assistant/help/*.md，依權限過濾後用地端嵌入排序。"""
 from __future__ import annotations
 
 import re
 from functools import lru_cache
 from pathlib import Path
+
+from assistant.help.embed import cosine, embed
 
 _DIR = Path(__file__).resolve().parent
 _WORD = re.compile(r"[A-Za-z0-9_.]+|[\u4e00-\u9fff]+")
@@ -33,6 +35,7 @@ def _parse(path: Path) -> dict:
     body = body.strip()
     title = meta.get("title") or path.stem
     keywords = meta.get("keywords", "")
+    blob = f"{title} {keywords} {body}"
     return {
         "slug": path.stem,
         "title": title,
@@ -41,6 +44,7 @@ def _parse(path: Path) -> dict:
         "content": body,
         "_title_terms": _terms(title + " " + keywords),
         "_body_terms": _terms(body),
+        "_blob": blob,
     }
 
 
@@ -49,20 +53,27 @@ def load_docs() -> tuple[dict, ...]:
     return tuple(_parse(p) for p in sorted(_DIR.glob("*.md")))
 
 
-def _score(wanted: set[str], doc: dict) -> int:
+def _keyword_score(wanted: set[str], doc: dict) -> int:
     return 3 * len(wanted & doc["_title_terms"]) + len(wanted & doc["_body_terms"])
+
+
+def _score(query: str, wanted: set[str], doc: dict, query_vec: list[float]) -> float:
+    keyword = _keyword_score(wanted, doc)
+    semantic = cosine(query_vec, embed(doc["_blob"]))
+    return keyword + 8.0 * max(semantic, 0.0)
 
 
 def search(query: str, permissions: set[str], limit: int = 2) -> list[dict]:
     wanted = _terms(query)
-    if not wanted:
+    if not wanted and not (query or "").strip():
         return []
+    query_vec = embed(query)
     scored = []
     for doc in load_docs():
         if doc["permission"] and doc["permission"] not in permissions:
             continue
-        score = _score(wanted, doc)
-        if score:
+        score = _score(query, wanted, doc, query_vec)
+        if score > 0.15:
             scored.append((score, doc))
     scored.sort(key=lambda item: -item[0])
     return [{k: v for k, v in doc.items() if not k.startswith("_")} for _, doc in scored[:limit]]
@@ -71,17 +82,19 @@ def search(query: str, permissions: set[str], limit: int = 2) -> list[dict]:
 def restricted(query: str, permissions: set[str], best_allowed: int) -> list[dict]:
     """比使用者可讀的說明更相符、但需要其他權限的說明：只回標題與權限，不回內容。"""
     wanted = _terms(query)
+    query_vec = embed(query)
     out = []
     for doc in load_docs():
         if doc["permission"] and doc["permission"] not in permissions:
-            score = _score(wanted, doc)
+            score = _score(query, wanted, doc, query_vec)
             if score > best_allowed:
                 out.append((score, {"title": doc["title"], "permission": doc["permission"]}))
     out.sort(key=lambda item: -item[0])
     return [d for _, d in out[:1]]
 
 
-def best_score(query: str, hits: list[dict]) -> int:
+def best_score(query: str, hits: list[dict]) -> float:
     wanted = _terms(query)
+    query_vec = embed(query)
     docs = {d["slug"]: d for d in load_docs()}
-    return max((_score(wanted, docs[h["slug"]]) for h in hits if h.get("slug") in docs), default=0)
+    return max((_score(query, wanted, docs[h["slug"]], query_vec) for h in hits if h.get("slug") in docs), default=0.0)

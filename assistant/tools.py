@@ -12,10 +12,12 @@ from typing import Any, Awaitable, Callable, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from assistant import contract
 from assistant import help as help_docs
 from config import get_settings
 from repository import admin_rbac, admin_users, api_keys, home, menu, outage_vcs, power_units
 from repository import assistant_queries as q
+from repository import assistant_sql as sqlq
 from repository import outage_core as core
 from repository import reserve_scenario as reserve
 from repository.periods import FAR_FUTURE, as_date, check_periods, covered, overlaps_year
@@ -40,6 +42,7 @@ class NoArgs(Args):
 class ToolContext:
     user: dict
     today: date
+    user_texts: tuple[str, ...] = ()
 
     @property
     def permissions(self) -> set[str]:
@@ -119,10 +122,12 @@ def _match(text: Optional[str], *fields: Optional[str]) -> bool:
 def _day(value: Optional[str], fallback: date) -> date:
     if not value:
         return fallback
+    if contract.is_placeholder(value):
+        raise ToolFailure("PLACEHOLDER", "日期請用使用者說出的 YYYY-MM-DD，不可填範例字", missing=["日期"])
     try:
         return date.fromisoformat(value[:10])
-    except ValueError as exc:
-        raise ToolFailure("INVALID_ARGS", "日期請用 YYYY-MM-DD") from exc
+    except ValueError as extra:
+        raise ToolFailure("INVALID_ARGS", "日期請用 YYYY-MM-DD") from extra
 
 
 # ---------- 所有登入者 ----------
@@ -181,6 +186,72 @@ async def _my_pages(_args: NoArgs, ctx: ToolContext) -> ToolOutput:
 
 class HelpArgs(Args):
     query: str = Field(description="要查的操作問題關鍵字，例如「合併到 main」「新增機組」「重設密碼」")
+
+
+class SchemaArgs(Args):
+    view: Optional[str] = Field(None, description="只看某一個檢視名稱；省略則列出你能查的全部檢視")
+
+
+async def _describe_schema(args: SchemaArgs, ctx: ToolContext) -> ToolOutput:
+    views = sqlq.describe_for(ctx.permissions)
+    if args.view:
+        needle = args.view.strip().lower()
+        views = [v for v in views if v["name"] == needle or needle in v["name"] or needle in v["title"]]
+        if not views:
+            raise ToolFailure("NOT_FOUND", f"找不到你能查的檢視「{args.view}」", next="lookup")
+    if not views:
+        raise ToolFailure("SQL_NO_VIEW", "你目前沒有可查的資料檢視。", next="ask_user")
+    compact = [
+        {
+            "name": v["name"],
+            "title": v["title"],
+            "note": v["note"],
+            "columns": [c["name"] for c in v["columns"]],
+        }
+        for v in views
+    ]
+    rows = [{"name": v["name"], "title": v["title"], "note": v["note"]} for v in compact]
+    return ToolOutput(
+        {
+            "view_count": len(compact),
+            "views": compact,
+            "note": "只能對這些檢視寫 SELECT。常見清單問題優先用具名查詢工具。",
+        },
+        rows=rows,
+        columns=[("name", "檢視"), ("title", "名稱"), ("note", "說明")],
+        card_title="可查檢視",
+    )
+
+
+class SqlArgs(Args):
+    sql: str = Field(description="一句唯讀 SELECT 或 WITH，只能使用 describe_schema 列出的檢視")
+
+
+async def _run_readonly_sql(args: SqlArgs, ctx: ToolContext) -> ToolOutput:
+    if not sqlq.describe_for(ctx.permissions):
+        raise ToolFailure("SQL_NO_VIEW", "你目前沒有可查的資料檢視。", next="ask_user")
+    try:
+        result = await sqlq.arun_readonly(args.sql, ctx.permissions)
+    except ValueError as extra:
+        code = str(extra)
+        if code == "SQL_DENIED":
+            raise ToolFailure(code, "這句查詢用到你沒有權限的檢視。", next="ask_user") from extra
+        if code == "SQL_EMPTY":
+            raise ToolFailure(code, "請提供一句 SELECT。", next="ask_user") from extra
+        if code == "SQL_FORBIDDEN":
+            raise ToolFailure(code, "這句 SQL 不被允許。只能查已授權檢視的單句 SELECT。", next="lookup") from extra
+        if code == "SQL_ERROR":
+            detail = getattr(extra, "detail", "") or "查詢失敗"
+            raise ToolFailure(code, f"SQL 執行失敗：{detail}。請依 describe_schema 重寫。", next="lookup") from extra
+        raise
+    rows = result["rows"]
+    columns = [(k, k) for k in (rows[0].keys() if rows else [])]
+    return ToolOutput(
+        {"views": result["views"], "row_count": result["row_count"], "note": "這是唯讀查詢結果。"},
+        rows=rows,
+        columns=columns or None,
+        card_title="查詢結果",
+    )
 
 
 async def _search_help(args: HelpArgs, ctx: ToolContext) -> ToolOutput:
@@ -258,6 +329,17 @@ class UnitArgs(Args):
     on_date: Optional[str] = Field(None, description="判斷狀態與容量的日期 YYYY-MM-DD，預設今天")
 
 
+def _sum_physical_capacity(unit: dict, day: date) -> Optional[float]:
+    total = 0.0
+    found = False
+    for pu in unit.get("physical_units") or []:
+        cap = q.capacity_on(pu.get("periods") or [], day)
+        if cap is not None:
+            total += cap
+            found = True
+    return round(total, 2) if found else None
+
+
 async def _list_units(args: UnitArgs, ctx: ToolContext) -> ToolOutput:
     day = _day(args.on_date, ctx.today)
     rows = []
@@ -291,7 +373,9 @@ async def _list_units(args: UnitArgs, ctx: ToolContext) -> ToolOutput:
                 "primary_fuel": (on_day or {}).get("primary_fuel_name") or u.get("primary_fuel_name"),
                 "secondary_fuel": (on_day or {}).get("secondary_fuel_name") or u.get("secondary_fuel_name"),
                 "status": STATUS_LABELS.get(status, status),
-                "capacity_mw": q.capacity_on(u["periods"], day),
+                "capacity_mw": u.get("capacity_mw")
+                if day == ctx.today
+                else _sum_physical_capacity(u, day),
             }
         )
     by_status: dict[str, int] = {}
@@ -635,10 +719,26 @@ _OWNERSHIP = {"own": "自有", "ipp": "民營"}
 _CLEAR = {"無", "none", "null", "清除", "移除", "-"}
 
 
+_LOOKUP_HINT = {
+    "機組": "請用機組清單或年度機組工具重查",
+    "電廠": "請用電廠清單工具重查",
+    "燃料": "請用燃料清單工具重查",
+    "主燃料": "請用燃料清單工具重查",
+    "次燃料": "請用燃料清單工具重查",
+}
+
+
+def _option_names(items: list[dict], fields: tuple[str, ...], limit: int = 10) -> list[str]:
+    names = []
+    for item in items[:limit]:
+        names.append(str(item.get(fields[-1]) or item.get(fields[0]) or ""))
+    return [n for n in names if n]
+
+
 def _pick(items: list[dict], text: Optional[str], fields: tuple[str, ...], what: str) -> dict:
     """依代碼或名稱找唯一一筆：先比完全相同，再比包含；找不到或不只一筆就請模型改問使用者。"""
     if not text or not text.strip():
-        raise ToolFailure("INVALID_ARGS", f"請指定{what}")
+        raise ToolFailure("MISSING_FIELDS", f"請指定{what}", missing=[what])
     needle = text.strip().lower()
     exact = [i for i in items if any((i.get(f) or "").lower() == needle for f in fields)]
     if len(exact) == 1:
@@ -646,10 +746,26 @@ def _pick(items: list[dict], text: Optional[str], fields: tuple[str, ...], what:
     hits = exact or [i for i in items if any(needle in (i.get(f) or "").lower() for f in fields)]
     if len(hits) == 1:
         return hits[0]
-    names = "、".join(i.get(fields[-1]) or i.get(fields[0]) for i in (hits or items)[:10])
+    pool = hits or items
+    options = _option_names(pool, fields)
+    total = len(pool)
+    listed = "、".join(options) if options else "（無）"
+    incomplete = f"；共 {total} 筆，只列前 {len(options)} 筆，清單不完整" if total > len(options) else f"；共 {total} 筆"
+    hint = _LOOKUP_HINT.get(what, "請用對應清單工具重查")
     if not hits:
-        raise ToolFailure("NOT_FOUND", f"找不到{what}「{text}」；現有：{names or '（無）'}")
-    raise ToolFailure("AMBIGUOUS", f"{what}「{text}」符合不只一筆：{names}，請使用者指定")
+        raise ToolFailure(
+            "NOT_FOUND",
+            f"找不到{what}「{text}」；現有：{listed}{incomplete}。{hint}，不可把這份名單當成全部。",
+            next="lookup",
+            options=options,
+            total=total,
+        )
+    raise ToolFailure(
+        "AMBIGUOUS",
+        f"{what}「{text}」符合不只一筆：{listed}{incomplete}，請使用者指定",
+        options=options,
+        total=total,
+    )
 
 
 def _validate(model: type[BaseModel], body: dict) -> dict:
@@ -840,7 +956,7 @@ def _period_body(period: dict, **overrides) -> dict:
         "effective_from": period["effective_from"],
         "effective_to": period.get("effective_to"),
         "status": period["status"],
-        "capacity_mw": period["capacity_mw"],
+        "capacity_mw": period.get("capacity_mw"),
         "primary_fuel_id": period.get("primary_fuel_id"),
         "secondary_fuel_id": period.get("secondary_fuel_id"),
     }
@@ -912,7 +1028,7 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
             "effective_from": start.isoformat(),
             "effective_to": None,
             "status": args.status or "commercial",
-            "capacity_mw": args.capacity_mw,
+            "capacity_mw": None,
             "primary_fuel_id": primary["fuel_id"] if primary else None,
             "secondary_fuel_id": secondary["fuel_id"] if secondary else None,
         }
@@ -927,6 +1043,7 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
             "review_note": None,
             "sort_order": args.sort_order if args.sort_order is not None else 0,
             "elec_ids": [],
+            "tech_type_id": None,
             "periods": [period],
         }
         fuel_name = {f["fuel_id"]: f["fuel_name"] for f in fuels}
@@ -986,6 +1103,7 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
         "review_note": base.get("review_note"),
         "sort_order": args.sort_order if args.sort_order is not None else base.get("sort_order", 0),
         "elec_ids": list(base.get("elec_ids") or []),
+        "tech_type_id": base.get("tech_type_id"),
         "periods": periods,
     }
     if not body["unit_code"] or not body["unit_name"]:
@@ -1103,18 +1221,42 @@ class OutageProposeArgs(YearArgs):
     block_start: Optional[str] = Field(None, description="move／delete：要改的那個方塊目前的起日；該機組只有一個方塊時可省略")
     outage_mw: Optional[float] = Field(None, description="只檢修部分容量時填 MW；整台停機不填")
     note: Optional[str] = Field(None, description="方塊備註")
+    branch: Optional[str] = Field(None, description="使用者指定的分支；主分支請填 main。沒講就省略，工具會改目前工作區")
+
+
+async def _wanted_branch(args: OutageProposeArgs, ctx: ToolContext) -> Optional[str]:
+    named = contract.normalize_branch(args.branch)
+    if named:
+        return named
+    if not ctx.user_texts:
+        return None
+    refs = await outage_vcs.alist_refs(args.year)
+    names = [r["name"] for r in refs.get("branches") or []]
+    hit = [n for n in names if contract.branch_mentioned(ctx.user_texts, n)]
+    if contract.branch_mentioned(ctx.user_texts, "main") and "main" in names and "main" not in hit:
+        hit.append("main")
+    uniq = list(dict.fromkeys(hit))
+    return uniq[0] if len(uniq) == 1 else None
 
 
 async def _propose_outage(args: OutageProposeArgs, ctx: ToolContext) -> ToolOutput:
     ws = await q.aworkspace_draft(args.year, ctx.user["user_id"])
     if ws["branch"] is None:
-        raise ToolFailure("DETACHED_READONLY", "你的工作區目前是唯讀檢視（不在分支上），請先切到分支")
+        raise ToolFailure("DETACHED_READONLY", "你的工作區目前是唯讀檢視（不在分支上），請先切到分支", next="open_page")
     if ws["merging"] or ws["conflict_count"]:
-        raise ToolFailure("MERGE_IN_PROGRESS", "你的工作區正在合併或還有衝突，請先到排程頁處理")
+        raise ToolFailure("MERGE_IN_PROGRESS", "你的工作區正在合併或還有衝突，請先到排程頁處理", next="open_page")
+    wanted = await _wanted_branch(args, ctx)
+    if wanted and wanted != ws["branch"]:
+        raise ToolFailure(
+            "BRANCH_MISMATCH",
+            f"你要改的是「{wanted}」，但目前工作區在「{ws['branch']}」。請先到排程作業頁切換分支，助理不能代為切換。",
+            next="open_page",
+            options=[ws["branch"], wanted],
+        )
     if ws["branch"] == "main" and "power.outage.approve" not in ctx.permissions:
-        raise ToolFailure("APPROVE_REQUIRED", "你的工作區在 main 分支，修改 main 需要核定權限；請先在排程頁建立或切換到自己的分支")
+        raise ToolFailure("APPROVE_REQUIRED", "你的工作區在 main 分支，修改 main 需要核定權限；請先在排程頁建立或切換到自己的分支", next="open_page")
     units = await outage_vcs.aunits_for_year(args.year)
-    unit = _pick(units, args.unit, ("unit_code", "unit_name"), "機組")
+    unit = _pick(units, args.unit, ("unit_code", "unit_name", "virtual_unit_code", "virtual_unit_name"), "機組")
     if not unit["schedulable"]:
         reason = (
             "該年沒有上線"
@@ -1331,21 +1473,23 @@ TOOLS: tuple[Tool, ...] = (
     Tool("get_today_overview", "今天總覽", "取得今天的系統總覽：大修排程年度與最近版本、機組商轉數與容量、帳號與 API KEY 數。只在籠統問「今天」「現況」「總覽」時用；問具體項目（機組、大修方塊、帳號、API KEY）改用對應工具。只回傳使用者有權限的區塊。", None, NoArgs, _today_overview),
     Tool("my_profile", "我的帳號", "查目前登入者的帳號、姓名、角色與權限。", None, NoArgs, _my_profile),
     Tool("list_my_pages", "可進入的頁面", "列出目前登入者可以進入的功能頁面與網址。問「有哪些功能」「去哪裡做」時用。", None, NoArgs, _my_pages),
-    Tool("search_help", "操作說明", "查本系統的操作步驟說明，涵蓋大修排程、版本管控、電廠機組、帳號權限、API KEY、改密碼與登出、助理能做什麼。問「怎麼做」「如何」「在哪裡」「忘記」或問助理功能時一律先用，不論問題是否提到新增或修改。", None, HelpArgs, _search_help),
+    Tool("search_help", "操作說明", "查本系統的操作步驟說明，涵蓋登入改密、資料課導覽、大修排程、版本管控、電廠機組、GDIS、帳號權限、API KEY 與助理能做什麼。問「怎麼做」「如何」「在哪裡」「忘記」或問助理功能時一律先用，不論問題是否提到新增或修改。", None, HelpArgs, _search_help),
+    Tool("describe_schema", "可查檢視", "列出你有權限查詢的助理檢視與欄位。寫 SQL 前先呼叫。常見清單問題仍用具名查詢工具。", None, SchemaArgs, _describe_schema),
+    Tool("run_readonly_sql", "唯讀 SQL", "對已授權的助理檢視執行一句 SELECT。只在具名查詢工具答不到的複雜 JOIN、彙總或篩選時使用。不可查實體表，也不可寫入。", None, SqlArgs, _run_readonly_sql),
     Tool("list_fuels", "燃料清單", "列出燃料管理表：燃料名稱、類別、是否需排大修、使用中的機組數。", "power.unit.manage", NoArgs, _list_fuels),
     Tool("list_plants", "電廠清單", "列出電廠：名稱、權屬、機組數與指定日期狀態。", "power.unit.manage", PlantArgs, _list_plants),
-    Tool("list_units", "機組清單", "列出機組並可依電廠、燃料、機組名稱、狀態篩選；回傳各機組在指定日期的狀態與容量，以及合計容量。問機組數量、合計容量、某機組狀態時用。", "power.unit.manage", UnitArgs, _list_units),
+    Tool("list_units", "虛擬機組清單", "列出虛擬機組並可依電廠、燃料、名稱、狀態篩選；回傳指定日期的狀態與實體機組加總容量。問機組數量、合計容量、某機組狀態時用。", "power.unit.manage", UnitArgs, _list_units),
     Tool("list_outage_years", "大修排程年度", "列出已建立大修排程的年度與各年度版本數。", "power.outage.view", NoArgs, _outage_years),
     Tool("outage_log", "大修版本紀錄", "列出某年度大修排程最近的 commit：時間、作者、說明、指向的分支與標籤。問「誰最近改了」「最近的版本」時用。", "power.outage.view", LogArgs, _outage_log),
     Tool("outage_commit_detail", "版本變更內容", "查某年度某一個版本相對上一版改了哪些大修方塊。", "power.outage.view", CommitArgs, _outage_commit),
     Tool("outage_diff", "版本差異", "比較某年度兩個版本（分支、標籤或 commit）之間大修方塊的差異。", "power.outage.view", DiffArgs, _outage_diff),
     Tool("outage_refs", "分支與標籤", "列出某年度大修排程的所有分支與標籤及其指向的版本。", "power.outage.view", YearArgs, _outage_refs),
     Tool("outage_blocks", "大修方塊", "查某年度某版本（預設 main）的大修方塊，可依機組／電廠與日期區間篩選；回傳方塊數、機組數與合計檢修容量。問「幾月有哪些機組大修」「某機組何時大修」時用。", "power.outage.view", BlockArgs, _outage_blocks),
-    Tool("outage_units_for_year", "年度機組", "列出某年度有上線的機組，以及哪些需要排大修。", "power.outage.view", YearArgs, _outage_units),
+    Tool("outage_units_for_year", "年度實體機組", "列出某年度有上線的實體機組，以及哪些需要排大修。", "power.outage.view", YearArgs, _outage_units),
     Tool("outage_reserve", "備轉容量率", "查某年度某需求情境下，指定版本（預設 main）每天的日／夜尖峰備轉容量率、最低日與低於門檻的日子。問備轉、供電是否足夠、哪幾天不夠時用。", "power.outage.view", ReserveArgs, _outage_reserve),
     Tool("my_outage_workspace", "我的工作區", "查目前登入者在某年度大修排程工作區的狀態與未提交的變更。", "power.outage.view", YearArgs, _my_workspace),
     Tool("propose_plant", "電廠變更預覽", "使用者要新增或修改電廠時用。新增時不要追問細目，立刻呼叫；只帶使用者已說的欄位，缺的留空。工具會準備預設表單，使用者按前往填寫後再到表單儲存。修改既有電廠才產生確認預覽。", "power.unit.manage", PlantProposeArgs, _propose_plant, form_draft=True, form_subjects=("電廠",)),
-    Tool("propose_unit", "機組變更預覽", "使用者要新增或修改機組時用。新增時不要追問電廠、代碼、名稱、燃料或容量，立刻呼叫；只帶使用者已說的欄位，缺的留空。工具會準備預設表單，使用者按前往填寫後再到表單儲存。修改既有機組才產生確認預覽。", "power.unit.manage", UnitProposeArgs, _propose_unit, form_draft=True, form_subjects=("機組",)),
+    Tool("propose_unit", "虛擬機組變更預覽", "使用者要新增或修改虛擬機組時用。新增時不要追問電廠、代碼、名稱或燃料，立刻呼叫；只帶使用者已說的欄位，缺的留空。容量由實體機組加總，不要追問。工具會準備預設表單，使用者按前往填寫後再到表單儲存。修改既有虛擬機組才產生確認預覽。", "power.unit.manage", UnitProposeArgs, _propose_unit, form_draft=True, form_subjects=("機組", "虛擬機組")),
     Tool("propose_fuel", "燃料變更預覽", "使用者要新增或修改燃料時用：產生變更預覽，使用者按確認後才會生效。", "power.unit.manage", FuelProposeArgs, _propose_fuel),
     Tool("propose_outage_block", "大修方塊變更預覽", "使用者要在大修排程新增、移動或刪除某機組的大修方塊時用：產生只改本人工作區的預覽（不會 commit），使用者按確認後才會生效。新增與移動需要使用者給明確的起日與迄日；只說月份或期間不明時先問，不要呼叫。整台停機不要填 outage_mw。", "power.outage.edit", OutageProposeArgs, _propose_outage),
     Tool("list_users", "帳號清單", "列出系統帳號、姓名、角色與啟用狀態。", "admin.users", NoArgs, _list_users),
@@ -1358,10 +1502,23 @@ _BY_NAME = {t.name: t for t in TOOLS}
 
 
 class ToolFailure(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        next: str = "",
+        missing: Optional[list[str]] = None,
+        options: Optional[list[str]] = None,
+        total: Optional[int] = None,
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.next = next
+        self.missing = missing
+        self.options = options
+        self.total = total
 
 
 _REPO_ERRORS = {
@@ -1369,6 +1526,114 @@ _REPO_ERRORS = {
     "COMMIT_NOT_FOUND": "找不到這個版本",
     "SCENARIO_NOT_FOUND": "找不到這個需求情境",
 }
+
+
+def _strip_form_placeholders(tool: Tool, args: Args) -> Args:
+    descriptions = contract.field_descriptions(tool.args)
+    updates = {}
+    for name, value in args.model_dump().items():
+        if name == "action":
+            continue
+        if contract.is_placeholder(value, descriptions.get(name, "")):
+            updates[name] = None
+    return args.model_copy(update=updates) if updates else args
+
+
+def _confirm_guard(tool: Tool, args: Args, ctx: ToolContext) -> None:
+    """確認預覽只接受使用者給過的必填欄位；缺欄、範例字、對話沒出現的猜測值一律失敗。"""
+    descriptions = contract.field_descriptions(tool.args)
+    dumped = args.model_dump()
+    placeholders = [
+        name
+        for name, value in dumped.items()
+        if name != "action" and contract.is_placeholder(value, descriptions.get(name, ""))
+    ]
+    if placeholders:
+        raise ToolFailure(
+            "PLACEHOLDER",
+            "參數含有範例字或欄位說明，請改用使用者說過的內容；沒說的不要填。",
+            missing=placeholders,
+        )
+
+    missing: list[str] = []
+    grounded_fields: list[tuple[str, Any]] = []
+    if tool.name == "propose_fuel":
+        if dumped.get("action") == "create":
+            for key, label in (("fuel_code", "燃料代碼"), ("fuel_name", "燃料名稱"), ("category", "類別")):
+                if not dumped.get(key):
+                    missing.append(label)
+                else:
+                    grounded_fields.append((label, dumped[key]))
+        else:
+            if not dumped.get("fuel"):
+                missing.append("燃料")
+            else:
+                grounded_fields.append(("燃料", dumped["fuel"]))
+    elif tool.name == "propose_plant":
+        if not dumped.get("plant"):
+            missing.append("電廠")
+        else:
+            grounded_fields.append(("電廠", dumped["plant"]))
+        if dumped.get("plant_name"):
+            grounded_fields.append(("電廠名稱", dumped["plant_name"]))
+        if dumped.get("plant_code"):
+            grounded_fields.append(("電廠代碼", dumped["plant_code"]))
+    elif tool.name == "propose_unit":
+        if not dumped.get("unit"):
+            missing.append("機組")
+        else:
+            grounded_fields.append(("機組", dumped["unit"]))
+        if dumped.get("unit_name"):
+            grounded_fields.append(("機組名稱", dumped["unit_name"]))
+        if dumped.get("unit_code"):
+            grounded_fields.append(("機組代碼", dumped["unit_code"]))
+    elif tool.name == "propose_outage_block":
+        if not dumped.get("unit"):
+            missing.append("機組")
+        else:
+            grounded_fields.append(("機組", dumped["unit"]))
+        if dumped.get("action") in ("add", "move"):
+            if not dumped.get("start"):
+                missing.append("起日")
+            if not dumped.get("end"):
+                missing.append("迄日")
+        if dumped.get("block_start"):
+            grounded_fields.append(("原起日", dumped["block_start"]))
+    if missing:
+        raise ToolFailure("MISSING_FIELDS", "還缺：" + "、".join(missing) + "。請向使用者確認，不可自己猜。", missing=missing)
+
+    if not ctx.user_texts:
+        return
+    ungrounded = [label for label, value in grounded_fields if not contract.mentioned(ctx.user_texts, value)]
+    if tool.name == "propose_outage_block" and dumped.get("action") in ("add", "move") and dumped.get("start") and dumped.get("end"):
+        dates, month_days, has_day = contract.date_evidence(ctx.user_texts)
+        try:
+            start = date.fromisoformat(str(dumped["start"])[:10])
+            end = date.fromisoformat(str(dumped["end"])[:10])
+        except ValueError as extra:
+            raise ToolFailure("INVALID_ARGS", "日期請用 YYYY-MM-DD", missing=["起日", "迄日"]) from extra
+        if not has_day:
+            ungrounded.extend(["起日", "迄日"])
+        else:
+            if not contract.date_grounded(start, dates, month_days):
+                ungrounded.append("起日")
+            if not contract.date_grounded(end, dates, month_days, allow_prev=True):
+                ungrounded.append("迄日")
+    if ungrounded:
+        labels = list(dict.fromkeys(ungrounded))
+        raise ToolFailure(
+            "UNGROUNDED",
+            "這些內容使用者還沒說清楚：" + "、".join(labels) + "。請追問，不可用預設值或範例日期。",
+            missing=labels,
+        )
+
+
+def _is_confirm_preview(tool: Tool, args: Args) -> bool:
+    if tool.name in {"propose_fuel", "propose_outage_block"}:
+        return True
+    if tool.name in {"propose_plant", "propose_unit"}:
+        return getattr(args, "action", None) == "update"
+    return False
 
 
 def allowed_tools(permissions: set[str]) -> list[Tool]:
@@ -1404,6 +1669,7 @@ class ToolRun:
             "ms": self.ms,
             "row_count": self.row_count,
             "error": None if self.ok else self.payload.get("message"),
+            "next": None if self.ok else self.payload.get("next"),
             "link": self.link,
             "card": self.card,
         }
@@ -1413,8 +1679,18 @@ async def run_tool(name: str, raw_args: dict, ctx: ToolContext) -> ToolRun:
     started = time.perf_counter()
     tool = get_tool(name)
 
-    def fail(code: str, message: str, title: str = name) -> ToolRun:
-        return ToolRun(name, title, raw_args, False, int((time.perf_counter() - started) * 1000), {"ok": False, "error": code, "message": message})
+    def fail(
+        code: str,
+        message: str,
+        title: str = name,
+        *,
+        next_step: str = "",
+        missing: Optional[list[str]] = None,
+        options: Optional[list[str]] = None,
+        total: Optional[int] = None,
+    ) -> ToolRun:
+        payload = contract.fail_payload(code, message, next_step=next_step, missing=missing, options=options, total=total)
+        return ToolRun(name, title, raw_args, False, int((time.perf_counter() - started) * 1000), payload)
 
     if tool is None:
         return fail("UNKNOWN_TOOL", f"沒有名為 {name} 的工具")
@@ -1423,22 +1699,44 @@ async def run_tool(name: str, raw_args: dict, ctx: ToolContext) -> ToolRun:
     try:
         args = tool.args.model_validate(raw_args or {})
     except ValidationError as exc:
+        missing = [".".join(str(p) for p in e["loc"]) for e in exc.errors() if e.get("loc")]
         detail = "；".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
-        return fail("INVALID_ARGS", f"參數錯誤：{detail}", tool.title)
+        return fail("INVALID_ARGS", f"參數錯誤：{detail}", tool.title, missing=missing)
+    if tool.form_draft and getattr(args, "action", None) == "create":
+        args = _strip_form_placeholders(tool, args)
     try:
+        if _is_confirm_preview(tool, args):
+            _confirm_guard(tool, args, ctx)
         out = await tool.handler(args, ctx)
     except ToolFailure as exc:
-        return fail(exc.code, exc.message, tool.title)
-    except ValueError as exc:
-        code = str(exc)
+        return fail(
+            exc.code,
+            exc.message,
+            tool.title,
+            next_step=exc.next,
+            missing=exc.missing,
+            options=exc.options,
+            total=exc.total,
+        )
+    except ValueError as extra:
+        code = str(extra)
         if code == "REPO_NOT_FOUND":
             years = [str(y["plan_year"]) for y in await home.aoutage_years(limit=10)]
             known = f"；已建立的年度：{'、'.join(years)}" if years else "；目前沒有任何年度"
-            return fail(code, f"{getattr(args, 'year', '')} 年度尚未建立大修排程{known}", tool.title)
+            return fail(
+                code,
+                f"{getattr(args, 'year', '')} 年度尚未建立大修排程{known}。若使用者要建立年度，請先查操作說明。",
+                tool.title,
+                next_step="search_help",
+                options=years,
+                total=len(years),
+            )
         if code in _REPO_ERRORS:
             return fail(code, _REPO_ERRORS[code], tool.title)
         if code == "INVALID_DATE" or "isoformat" in code:
             return fail("INVALID_ARGS", "日期格式請用 YYYY-MM-DD", tool.title)
+        if code.startswith("SQL_"):
+            return fail(code, "SQL 查詢不被允許或執行失敗。", tool.title, next_step="lookup")
         raise
 
     limit = get_settings().ASSISTANT_MAX_ROWS

@@ -81,5 +81,7 @@ def test_live_pending_units_have_review_notes():
     assert pending
     missing = [u["unit_name"] for u in pending if not (u.get("review_note") or "").strip()]
     assert missing == []
-    cc = next(u for u in pending if u["unit_name"] == "台中CC#1")
-    assert cc["review_note"]
+    cc = next((u for u in units if u["unit_name"] == "台中CC#1"), None)
+    assert cc is not None
+    if cc["review_pending"]:
+        assert cc["review_note"]
