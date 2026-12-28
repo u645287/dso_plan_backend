@@ -15,7 +15,6 @@ def _cleanup() -> None:
 def test_pending_unit_keeps_review_note_and_clears_when_confirmed():
     _cleanup()
     admin = auth_header(login_ready(client, "admin"))
-    fuels = {f["fuel_code"]: f for f in client.get("/api/v1/power/fuels", headers=admin).json()["data"]}
     plant = client.post(
         "/api/v1/power/plants",
         headers=admin,
@@ -34,14 +33,6 @@ def test_pending_unit_keeps_review_note_and_clears_when_confirmed():
             "unit_name": "TST_RN1",
             "review_pending": True,
             "review_note": "容量待核對",
-            "periods": [
-                {
-                    "effective_from": "2090-01-01",
-                    "status": "commercial",
-                    "capacity_mw": 10,
-                    "primary_fuel_id": fuels["gas"]["fuel_id"],
-                }
-            ],
         },
     )
     assert created.status_code == 200, created.text
@@ -58,14 +49,6 @@ def test_pending_unit_keeps_review_note_and_clears_when_confirmed():
             "unit_name": "TST_RN1",
             "review_pending": False,
             "review_note": "容量待核對",
-            "periods": [
-                {
-                    "effective_from": "2090-01-01",
-                    "status": "commercial",
-                    "capacity_mw": 10,
-                    "primary_fuel_id": fuels["gas"]["fuel_id"],
-                }
-            ],
         },
     )
     assert cleared.status_code == 200, cleared.text

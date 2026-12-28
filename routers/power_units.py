@@ -8,7 +8,13 @@ from dependencies.auth import require_permission
 from repository import audit as audit_repo
 from repository import gdis_query
 from repository import power_units as repo
+from repository import regions as regions_repo
 from schemas.power_schemas import (
+    CountyBody,
+    CountyMoveBody,
+    RegionBody,
+    RegionScenarioBody,
+    RegionScenarioUpdateBody,
     FuelBody,
     GdisLinkCreate,
     GdisLinkUpdate,
@@ -16,6 +22,7 @@ from schemas.power_schemas import (
     PlantBody,
     TechTypeBody,
     UnitBody,
+    UnitWithPhysicalBody,
 )
 
 settings = get_settings()
@@ -44,6 +51,21 @@ _ERRORS = {
     "PERIOD_OVERLAP": (400, "生效期間彼此不可重疊"),
     "INVALID_DATE": (400, "日期格式錯誤"),
     "PLANT_CODE_INVALID": (400, "電廠代碼格式錯誤"),
+    "PLANT_COUNTY_REQUIRED": (400, "請先選擇廠址縣市"),
+    "PLANT_COUNTY_INVALID": (400, "電廠的廠址縣市或引接縣市不正確"),
+    "PLANT_GRID_COUNTY_REASON_REQUIRED": (400, "引接縣市與廠址縣市不同時必須填寫原因"),
+    "SCENARIO_EXISTS": (400, "情境名稱已存在"),
+    "SCENARIO_NOT_FOUND": (404, "情境不存在"),
+    "SCENARIO_LAST": (400, "至少要保留一個情境"),
+    "SCENARIO_DEFAULT": (400, "預設情境無法刪除"),
+    "REGION_SCENARIO_MISMATCH": (400, "目標區域不屬於目前情境"),
+    "REGION_NAME_REQUIRED": (400, "請填寫名稱"),
+    "REGION_EXISTS": (400, "區域名稱已存在"),
+    "REGION_NOT_FOUND": (404, "區域不存在"),
+    "REGION_IN_USE": (400, "此區域仍有縣市，無法刪除"),
+    "COUNTY_EXISTS": (400, "此縣市已存在"),
+    "COUNTY_NOT_FOUND": (404, "縣市不存在"),
+    "COUNTY_IN_USE": (400, "仍有電廠使用此縣市，無法刪除"),
     "UNIT_CODE_INVALID": (400, "機組代碼格式錯誤"),
     "GDIS_UNIT_ID_INVALID": (400, "GDIS UnitID 格式錯誤"),
     "GDIS_UNIT_ID_EXISTS": (400, "GDIS UnitID 已存在"),
@@ -123,6 +145,152 @@ async def delete_fuel(fuel_id: IdPath, request: Request, user: dict = Depends(re
     return ok(None, "燃料已刪除")
 
 
+@router.get("/power/region-scenarios")
+async def list_region_scenarios(user: dict = Depends(require_permission(_PERM))):
+    return ok(await regions_repo.alist_scenarios())
+
+
+@router.post("/power/region-scenarios")
+async def create_region_scenario(
+    body: RegionScenarioBody, request: Request, user: dict = Depends(require_permission(_PERM))
+):
+    try:
+        row = await regions_repo.acreate_scenario(body.scenario_name, body.copy_from)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "region_scenario_create", row["scenario_name"], request)
+    return ok(row, "情境已建立")
+
+
+@router.patch("/power/region-scenarios/{scenario_id}")
+async def update_region_scenario(
+    scenario_id: IdPath, body: RegionScenarioUpdateBody, request: Request,
+    user: dict = Depends(require_permission(_PERM)),
+):
+    try:
+        row = await regions_repo.aupdate_scenario(scenario_id, body.scenario_name)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "region_scenario_update", row["scenario_name"], request)
+    return ok(row, "情境已更新")
+
+
+@router.delete("/power/region-scenarios/{scenario_id}")
+async def delete_region_scenario(
+    scenario_id: IdPath, request: Request, user: dict = Depends(require_permission(_PERM))
+):
+    try:
+        row = await regions_repo.adelete_scenario(scenario_id)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "region_scenario_delete", row["scenario_name"], request)
+    return ok(None, "情境已刪除")
+
+
+@router.post("/power/regions")
+async def create_region(body: RegionBody, request: Request, user: dict = Depends(require_permission(_PERM))):
+    try:
+        row = await regions_repo.acreate_region(body.region_name, body.scenario_id)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "region_create", row["region_name"], request)
+    return ok(row, "區域已建立")
+
+
+@router.patch("/power/regions/{region_code}")
+async def update_region(
+    region_code: str, body: RegionBody, request: Request, user: dict = Depends(require_permission(_PERM))
+):
+    try:
+        row = await regions_repo.aupdate_region(region_code, body.region_name)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "region_update", row["region_name"], request)
+    return ok(row, "區域已更新")
+
+
+@router.delete("/power/regions/{region_code}")
+async def delete_region(region_code: str, request: Request, user: dict = Depends(require_permission(_PERM))):
+    try:
+        row = await regions_repo.adelete_region(region_code)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "region_delete", row["region_name"], request)
+    return ok(None, "區域已刪除")
+
+
+@router.post("/power/counties")
+async def create_county(body: CountyBody, request: Request, user: dict = Depends(require_permission(_PERM))):
+    try:
+        row = await regions_repo.acreate_county(body.county_name)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "county_create", row["county_name"], request)
+    return ok(row, "縣市已建立")
+
+
+@router.put("/power/counties/{county_id}")
+async def rename_county(
+    county_id: IdPath, body: CountyBody, request: Request, user: dict = Depends(require_permission(_PERM))
+):
+    try:
+        row = await regions_repo.arename_county(county_id, body.county_name)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "county_update", row["county_name"], request)
+    return ok(row, "縣市已更新")
+
+
+@router.patch("/power/counties/{county_id}")
+async def move_county(
+    county_id: IdPath, body: CountyMoveBody, request: Request, user: dict = Depends(require_permission(_PERM))
+):
+    try:
+        row = await regions_repo.amove_county(county_id, body.scenario_id, body.region_code)
+    except ValueError as exc:
+        _raise(exc)
+    await audit_repo.awrite_audit(
+        user["account"],
+        "county_move",
+        target=row["county_name"],
+        detail={
+            "from": row["previous_region_code"],
+            "to": row["region_code"],
+            "scenario_id": row["scenario_id"],
+        },
+        ip=_ip(request),
+    )
+    return ok(row, "縣市所屬區域已調整")
+
+
+@router.delete("/power/counties/{county_id}")
+async def delete_county(county_id: IdPath, request: Request, user: dict = Depends(require_permission(_PERM))):
+    try:
+        row = await regions_repo.adelete_county(county_id)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "county_delete", row["county_name"], request)
+    return ok(None, "縣市已刪除")
+
+
+def _plant_data(body: PlantBody) -> dict:
+    data = body.model_dump()
+    for key in ("county", "grid_county", "grid_county_reason"):
+        if key not in body.model_fields_set:
+            data.pop(key, None)
+    return data
+
+
+async def _audit_plant(user: dict, action: str, row: dict, request: Request) -> None:
+    await audit_repo.awrite_audit(
+        user["account"],
+        action,
+        target=row["plant_code"],
+        detail={k: row.get(k) for k in ("county", "grid_county", "grid_county_reason")},
+        ip=_ip(request),
+    )
+
+
 @router.get("/power/plants")
 async def list_plants(user: dict = Depends(require_permission(_PERM))):
     return ok(await repo.alist_plants())
@@ -131,10 +299,10 @@ async def list_plants(user: dict = Depends(require_permission(_PERM))):
 @router.post("/power/plants")
 async def create_plant(body: PlantBody, request: Request, user: dict = Depends(require_permission(_PERM))):
     try:
-        row = await repo.acreate_plant(body.model_dump())
+        row = await repo.acreate_plant(_plant_data(body))
     except ValueError as exc:
         _raise(exc)
-    await _audit(user, "plant_create", body.plant_code, request)
+    await _audit_plant(user, "plant_create", row, request)
     return ok(row, "電廠已建立")
 
 
@@ -143,10 +311,10 @@ async def update_plant(
     plant_id: IdPath, body: PlantBody, request: Request, user: dict = Depends(require_permission(_PERM))
 ):
     try:
-        row = await repo.aupdate_plant(plant_id, body.model_dump())
+        row = await repo.aupdate_plant(plant_id, _plant_data(body))
     except ValueError as exc:
         _raise(exc)
-    await _audit(user, "plant_update", body.plant_code, request)
+    await _audit_plant(user, "plant_update", row, request)
     return ok(row, "電廠已更新")
 
 
@@ -230,6 +398,53 @@ async def create_unit(body: UnitBody, request: Request, user: dict = Depends(req
         _raise(exc)
     await _audit(user, "unit_create", body.unit_code, request)
     return ok(row, "機組已建立")
+
+
+async def _save_unit_with_physical(
+    unit_id: int | None, body: UnitWithPhysicalBody, request: Request, user: dict
+):
+    try:
+        row = await repo.asave_unit_with_physical(
+            unit_id,
+            body.unit.model_dump(),
+            [p.model_dump() for p in body.physical_units],
+            body.delete_physical_unit_ids,
+        )
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(
+        user,
+        "unit_create" if unit_id is None else "unit_update",
+        row["unit_code"],
+        request,
+    )
+    for physical in body.physical_units:
+        await _audit(
+            user,
+            "physical_unit_update" if physical.physical_unit_id else "physical_unit_create",
+            physical.physical_code,
+            request,
+        )
+    for physical_id in body.delete_physical_unit_ids:
+        await _audit(user, "physical_unit_delete", str(physical_id), request)
+    return ok(row, "機組已建立" if unit_id is None else "機組已儲存")
+
+
+@router.post("/power/units/with-physical")
+async def create_unit_with_physical(
+    body: UnitWithPhysicalBody, request: Request, user: dict = Depends(require_permission(_PERM))
+):
+    return await _save_unit_with_physical(None, body, request, user)
+
+
+@router.patch("/power/units/{unit_id}/with-physical")
+async def update_unit_with_physical(
+    unit_id: IdPath,
+    body: UnitWithPhysicalBody,
+    request: Request,
+    user: dict = Depends(require_permission(_PERM)),
+):
+    return await _save_unit_with_physical(unit_id, body, request, user)
 
 
 @router.patch("/power/units/{unit_id}")

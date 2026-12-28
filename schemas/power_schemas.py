@@ -33,6 +33,32 @@ class PlantBody(StrictModel):
     ownership: Literal["own", "ipp"] = "own"
     sort_order: int = 0
     periods: list[PlantPeriod] = []
+    county: Optional[str] = Field(None, max_length=16)
+    grid_county: Optional[str] = Field(None, max_length=16)
+    grid_county_reason: Optional[str] = Field(None, max_length=500)
+
+
+class RegionScenarioBody(StrictModel):
+    scenario_name: str = Field(min_length=1, max_length=64)
+    copy_from: Optional[Id] = None
+
+
+class RegionScenarioUpdateBody(StrictModel):
+    scenario_name: str = Field(min_length=1, max_length=64)
+
+
+class RegionBody(StrictModel):
+    region_name: str = Field(min_length=1, max_length=64)
+    scenario_id: Optional[Id] = None
+
+
+class CountyBody(StrictModel):
+    county_name: str = Field(min_length=1, max_length=16)
+
+
+class CountyMoveBody(StrictModel):
+    scenario_id: Id
+    region_code: Optional[str] = Field(None, min_length=1, max_length=16)
 
 
 class UnitPeriod(StrictModel):
@@ -55,7 +81,7 @@ class PhysicalPeriod(StrictModel):
 
 class UnitBody(StrictModel):
     plant_id: Id
-    unit_code: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    unit_code: str = Field(pattern=r"^[A-Za-z0-9_#-]{1,32}$")
     unit_name: str = Field(min_length=1, max_length=64)
     ownership: Literal["own", "ipp"] = "own"
     review_pending: bool = False
@@ -63,15 +89,24 @@ class UnitBody(StrictModel):
     sort_order: int = 0
     tech_type_id: Optional[Id] = None
     elec_ids: list[str] = []
-    periods: list[UnitPeriod] = []
 
 
 class PhysicalUnitBody(StrictModel):
-    physical_code: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    physical_code: str = Field(pattern=r"^[A-Za-z0-9_#-]{1,32}$")
     physical_name: str = Field(min_length=1, max_length=64)
     tech_type_id: Optional[Id] = None
     sort_order: int = 0
     periods: list[PhysicalPeriod] = []
+
+
+class PhysicalUnitChange(PhysicalUnitBody):
+    physical_unit_id: Optional[Id] = None
+
+
+class UnitWithPhysicalBody(StrictModel):
+    unit: UnitBody
+    physical_units: list[PhysicalUnitChange] = []
+    delete_physical_unit_ids: list[Id] = []
 
 
 class TechTypeBody(StrictModel):

@@ -33,14 +33,6 @@ def _unit_payload(plant_id: int, fuel_id: int, code: str, name: str) -> dict:
         "plant_id": plant_id,
         "unit_code": code,
         "unit_name": name,
-        "periods": [
-            {
-                "effective_from": "2090-01-01",
-                "status": "commercial",
-                "capacity_mw": 100,
-                "primary_fuel_id": fuel_id,
-            }
-        ],
     }
 
 

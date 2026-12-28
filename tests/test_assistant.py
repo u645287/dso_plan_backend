@@ -324,7 +324,7 @@ def test_scrub_and_truncation():
 
 _WATCHED = (
     "outage_workspace", "outage_commit", "outage_ref", "outage_reflog", "outage_repo",
-    "unit", "unit_period", "plant", "fuel", '"user"', "role", "role_permission", "api_key",
+    "unit", "physical_unit_period", "plant", "fuel", '"user"', "role", "role_permission", "api_key",
 )
 
 
@@ -567,7 +567,7 @@ def test_preview_guards_and_form_placeholders():
                 "propose_unit",
                 {
                     "action": "create",
-                    "unit_code": "機組代碼（英數、底線、連字號）；新增時有講才填，沒講就留空",
+                    "unit_code": "機組代碼（英數、底線、連字號、#）；新增時有講才填，沒講就留空",
                     "unit_name": "機組名稱；新增時有講才填，沒講就留空",
                 },
                 power,

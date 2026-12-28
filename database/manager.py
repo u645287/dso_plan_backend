@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import uuid
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from typing import Any, List, Optional, Sequence, Union
 
 from psycopg.types.json import Jsonb
@@ -29,6 +30,9 @@ def _safe_ident(name: str) -> str:
     if not _IDENT.match(name):
         raise ValueError(f"不安全的 SQL 識別名：{name!r}")
     return name
+
+
+_shared_async_tx: ContextVar[Optional["_ATx"]] = ContextVar("shared_async_tx", default=None)
 
 
 class DatabaseManager:
@@ -134,6 +138,9 @@ class DatabaseManager:
         return self._async_engine
 
     async def aquery(self, sql: str, params: Optional[dict] = None) -> List[dict]:
+        shared = _shared_async_tx.get()
+        if shared is not None:
+            return await shared.query(sql, params)
         engine = self._ensure_async_engine()
         async with engine.connect() as conn:
             result = await conn.execute(self._stmt(sql), self._adapt_params(params))
@@ -169,6 +176,10 @@ class DatabaseManager:
 
     @asynccontextmanager
     async def atransaction(self):
+        shared = _shared_async_tx.get()
+        if shared is not None:
+            yield shared
+            return
         engine = self._ensure_async_engine()
         async with engine.connect() as conn:
             tx = _ATx(self, conn)
@@ -178,6 +189,16 @@ class DatabaseManager:
             except Exception:
                 await conn.rollback()
                 raise
+
+    @asynccontextmanager
+    async def ashared_transaction(self):
+        """讓多個既有的讀寫函式共用同一個交易，任一步失敗就全部回復。"""
+        async with self.atransaction() as tx:
+            token = _shared_async_tx.set(tx)
+            try:
+                yield tx
+            finally:
+                _shared_async_tx.reset(token)
 
     async def aquery_readonly(self, sql: str, timeout_ms: int = 5000) -> List[dict]:
         """在唯讀交易中執行已通過守衛的查詢。timeout_ms 只接受正整數。"""

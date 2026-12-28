@@ -66,34 +66,32 @@ async def aoutage_years(limit: int = 3) -> list[dict]:
 async def aunit_counts(today: date) -> dict:
     plants = await db_manager.aquery("SELECT count(*) AS n FROM plant")
     units = await db_manager.aquery("SELECT unit_id FROM unit")
-    periods = await db_manager.aquery(
-        "SELECT unit_id, effective_from, effective_to, status FROM unit_period"
-    )
     physical = await db_manager.aquery(
         """
-        SELECT pu.unit_id, pup.effective_from, pup.effective_to, pup.capacity_mw
+        SELECT pu.unit_id, pu.physical_unit_id, pup.effective_from, pup.effective_to,
+               pup.status, pup.capacity_mw
         FROM physical_unit pu
         JOIN physical_unit_period pup ON pup.physical_unit_id = pu.physical_unit_id
         """
     )
-    by_unit: dict[str, list[dict]] = {u["unit_id"]: [] for u in units}
-    for p in periods:
-        by_unit.setdefault(p["unit_id"], []).append(p)
-    cap_by: dict = {}
+    by_unit: dict = {u["unit_id"]: {} for u in units}
     for p in physical:
-        cap_by.setdefault(p["unit_id"], []).append(p)
+        by_unit.setdefault(p["unit_id"], {}).setdefault(p["physical_unit_id"], []).append(p)
 
     counts = {"commercial": 0, "test": 0, "not_online": 0, "retired": 0}
     commercial_mw = 0.0
-    for unit_id, rows in by_unit.items():
-        status = derive_status(rows, today)
+    rank = ("commercial", "test", "not_online", "retired")
+    for kids in by_unit.values():
+        statuses = [derive_status(rows, today) for rows in kids.values()] or ["not_online"]
+        status = next((s for s in rank if s in statuses), "not_online")
         counts[status] = counts.get(status, 0) + 1
         if status != "commercial":
             continue
-        for p in cap_by.get(unit_id, []):
-            end = as_date(p.get("effective_to"))
-            if as_date(p["effective_from"]) <= today and (end is None or today < end):
-                commercial_mw += float(p["capacity_mw"])
+        for rows in kids.values():
+            for p in rows:
+                end = as_date(p.get("effective_to"))
+                if as_date(p["effective_from"]) <= today and (end is None or today < end):
+                    commercial_mw += float(p["capacity_mw"])
     return {
         "plant_count": int(plants[0]["n"]),
         "unit_count": len(by_unit),

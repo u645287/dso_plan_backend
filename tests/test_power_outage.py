@@ -45,20 +45,21 @@ def env():
                 "plant_id": plant["plant_id"],
                 "unit_code": code,
                 "unit_name": code,
-                "periods": stamped,
             },
         )
         assert res.status_code == 200, res.text
         data = res.json()["data"]
-        assert data["periods"][0]["primary_fuel_id"] == fuels[fuel]["fuel_id"]
-        assert data["periods"][0]["secondary_fuel_name"] == (fuels[secondary]["fuel_name"] if secondary else None)
+        assert data["periods"] == []
         phys = client.post(
             f"/api/v1/power/units/{data['unit_id']}/physical-units",
             headers=admin,
             json={"physical_code": code, "physical_name": code, "periods": stamped},
         )
         assert phys.status_code == 200, phys.text
-        return data["unit_id"], phys.json()["data"]["physical_unit_id"]
+        phys_data = phys.json()["data"]
+        assert phys_data["periods"][0]["primary_fuel_id"] == fuels[fuel]["fuel_id"]
+        assert phys_data["periods"][0]["secondary_fuel_name"] == (fuels[secondary]["fuel_name"] if secondary else None)
+        return data["unit_id"], phys_data["physical_unit_id"]
 
     vu1, u1 = unit("TST_U1", "gas", [{"effective_from": "2098-06-01", "status": "commercial", "capacity_mw": 500}])
     vu2, u2 = unit(
@@ -76,14 +77,6 @@ def env():
             "unit_code": "TST_PND",
             "unit_name": "TST_PND",
             "review_pending": True,
-            "periods": [
-                {
-                    "effective_from": "2099-01-01",
-                    "status": "commercial",
-                    "capacity_mw": 200,
-                    "primary_fuel_id": fuels["gas"]["fuel_id"],
-                }
-            ],
         },
     )
     assert pending.status_code == 200, pending.text
@@ -114,14 +107,6 @@ def env():
             "unit_code": "TST_M",
             "unit_name": "TST_M",
             "elec_ids": ["10000000001", "10000000002"],
-            "periods": [
-                {
-                    "effective_from": "2099-01-01",
-                    "status": "commercial",
-                    "capacity_mw": 10,
-                    "primary_fuel_id": fuels["gas"]["fuel_id"],
-                }
-            ],
         },
     )
     assert metered.status_code == 200, metered.text
@@ -134,14 +119,6 @@ def env():
             "unit_code": "TST_M2",
             "unit_name": "TST_M2",
             "elec_ids": ["10000000001"],
-            "periods": [
-                {
-                    "effective_from": "2099-01-01",
-                    "status": "commercial",
-                    "capacity_mw": 10,
-                    "primary_fuel_id": fuels["gas"]["fuel_id"],
-                }
-            ],
         },
     )
     assert clash.status_code == 400
@@ -189,13 +166,23 @@ def commit(h, message="m"):
 
 def test_unit_rules(env):
     admin = env["admin"]
-    res = client.post(
+    created = client.post(
         "/api/v1/power/units",
         headers=admin,
         json={
             "plant_id": env["plant"]["plant_id"],
             "unit_code": "TST_BAD",
             "unit_name": "bad",
+        },
+    )
+    assert created.status_code == 200, created.text
+    bad_id = created.json()["data"]["unit_id"]
+    res = client.post(
+        f"/api/v1/power/units/{bad_id}/physical-units",
+        headers=admin,
+        json={
+            "physical_code": "TST_BAD",
+            "physical_name": "bad",
             "periods": [
                 {
                     "effective_from": "2080-01-01",
@@ -209,12 +196,11 @@ def test_unit_rules(env):
     )
     assert res.json()["error_code"] == "UNIT_OUT_OF_PLANT"
     res = client.post(
-        "/api/v1/power/units",
+        f"/api/v1/power/units/{bad_id}/physical-units",
         headers=admin,
         json={
-            "plant_id": env["plant"]["plant_id"],
-            "unit_code": "TST_BAD",
-            "unit_name": "bad",
+            "physical_code": "TST_BAD",
+            "physical_name": "bad",
             "periods": [
                 {
                     "effective_from": "2090-01-01",
@@ -228,8 +214,9 @@ def test_unit_rules(env):
     )
     assert res.json()["error_code"] == "SECONDARY_SAME_AS_PRIMARY"
     units = {u["unit_id"]: u for u in client.get("/api/v1/power/units", headers=admin).json()["data"]}
-    assert units[env["vu1"]]["periods"][0]["secondary_fuel_id"] is None
-    assert units[env["vu1"]]["periods"][0]["secondary_fuel_name"] is None
+    assert units[env["vu1"]]["periods"] == []
+    assert units[env["vu1"]]["physical_units"][0]["periods"][0]["secondary_fuel_id"] is None
+    assert units[env["vu1"]]["physical_units"][0]["periods"][0]["secondary_fuel_name"] is None
     assert units[env["vu1"]]["physical_units"][0]["capacity_mw"] == 500
     assert len(units[env["vu1"]]["physical_units"]) == 1
     assert client.get("/api/v1/power/units", headers=env["data"]).status_code == 403

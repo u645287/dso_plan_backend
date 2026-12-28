@@ -59,4 +59,10 @@ MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep("038", "038_assistant_sql_views.py", "助理唯讀檢視，供受控 Text-to-SQL"),
     MigrationStep("039", "039_virtual_physical_units.py", "虛擬機組與實體機組、技術類別，GDIS 只留手動對照"),
     MigrationStep("040", "040_assistant_sql_views.py", "助理唯讀檢視改為虛擬機組與實體機組"),
+    MigrationStep("041", "041_drop_virtual_unit_period.py", "虛擬機組移除生效期間，助理檢視改由實體機組帶出"),
+    MigrationStep("042", "042_plant_county_region.py", "電廠新增縣市、區域與區域修正原因"),
+    MigrationStep("043", "043_region_county.py", "建立區域與縣市主檔"),
+    MigrationStep("044", "044_region_scenarios.py", "建立區域情境與電廠引接縣市"),
+    MigrationStep("045", "045_county_rename_cascade.py", "縣市改名同步更新電廠"),
+    MigrationStep("046", "046_default_region_scenario.py", "國發會區域設為不可刪除的預設情境"),
 )

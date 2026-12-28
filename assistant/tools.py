@@ -20,7 +20,7 @@ from repository import assistant_queries as q
 from repository import assistant_sql as sqlq
 from repository import outage_core as core
 from repository import reserve_scenario as reserve
-from repository.periods import FAR_FUTURE, as_date, check_periods, covered, overlaps_year
+from repository.periods import overlaps_year
 from schemas.power_schemas import FuelBody, PlantBody, UnitBody
 
 SENSITIVE_KEYS = frozenset(
@@ -340,6 +340,37 @@ def _sum_physical_capacity(unit: dict, day: date) -> Optional[float]:
     return round(total, 2) if found else None
 
 
+def _virtual_status(unit: dict, day: date) -> str:
+    kids = unit.get("physical_units") or []
+    if not kids:
+        return "not_online"
+    statuses = [q.unit_status_on(pu.get("periods") or [], day) for pu in kids]
+    for pref in ("commercial", "test", "not_online", "retired"):
+        if pref in statuses:
+            return pref
+    return "not_online"
+
+
+def _period_on(periods: list[dict], day: date) -> Optional[dict]:
+    return next(
+        (
+            p
+            for p in periods
+            if date.fromisoformat(str(p["effective_from"])[:10]) <= day
+            and (not p.get("effective_to") or day < date.fromisoformat(str(p["effective_to"])[:10]))
+        ),
+        None,
+    )
+
+
+def _virtual_period_on(unit: dict, day: date) -> Optional[dict]:
+    for pu in unit.get("physical_units") or []:
+        period = _period_on(pu.get("periods") or [], day)
+        if period:
+            return period
+    return None
+
+
 async def _list_units(args: UnitArgs, ctx: ToolContext) -> ToolOutput:
     day = _day(args.on_date, ctx.today)
     rows = []
@@ -347,24 +378,18 @@ async def _list_units(args: UnitArgs, ctx: ToolContext) -> ToolOutput:
         if not _match(args.plant, u["plant_name"], u["plant_code"]):
             continue
         fuel_names = [u.get("primary_fuel_name"), u.get("secondary_fuel_name")]
-        for period in u.get("periods") or []:
-            fuel_names.extend([period.get("primary_fuel_name"), period.get("secondary_fuel_name")])
+        for pu in u.get("physical_units") or []:
+            fuel_names.extend([pu.get("primary_fuel_name"), pu.get("secondary_fuel_name")])
+            for period in pu.get("periods") or []:
+                fuel_names.extend([period.get("primary_fuel_name"), period.get("secondary_fuel_name")])
         if not _match(args.fuel, *fuel_names):
             continue
         if not _match(args.unit, u["unit_name"], u["unit_code"]):
             continue
-        status = q.unit_status_on(u["periods"], day)
+        status = _virtual_status(u, day)
         if args.status and status != args.status:
             continue
-        on_day = next(
-            (
-                p
-                for p in u.get("periods") or []
-                if date.fromisoformat(str(p["effective_from"])[:10]) <= day
-                and (not p.get("effective_to") or day < date.fromisoformat(str(p["effective_to"])[:10]))
-            ),
-            None,
-        )
+        on_day = _virtual_period_on(u, day)
         rows.append(
             {
                 "plant_name": u["plant_name"],
@@ -842,12 +867,14 @@ def _proposal_output(p: dict) -> ToolOutput:
     )
 
 
-def _code_ok(value: Optional[str], what: str) -> Optional[str]:
+def _code_ok(value: Optional[str], what: str, allow_hash: bool = False) -> Optional[str]:
     text = str(value or "").strip()
     if not text:
         return None
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", text):
-        raise ToolFailure("INVALID_ARGS", f"{what}只能用英數、底線或連字號，最長 32 字")
+    pattern = r"[A-Za-z0-9_#-]{1,32}" if allow_hash else r"[A-Za-z0-9_-]{1,32}"
+    if not re.fullmatch(pattern, text):
+        allowed = "英數、底線、連字號或 #" if allow_hash else "英數、底線或連字號"
+        raise ToolFailure("INVALID_ARGS", f"{what}只能用{allowed}，最長 32 字")
     return text
 
 
@@ -910,6 +937,8 @@ async def _propose_plant(args: PlantProposeArgs, ctx: ToolContext) -> ToolOutput
         "periods": [{"effective_from": p["effective_from"], "effective_to": p.get("effective_to")} for p in base["periods"]],
     }
     body = _validate(PlantBody, body)
+    for key in ("county", "grid_county", "grid_county_reason"):
+        body.pop(key, None)
     taken = [p for p in plants if p["plant_code"] == body["plant_code"] and p is not current]
     if taken:
         raise ToolFailure("PLANT_EXISTS", f"電廠代碼 {body['plant_code']} 已被「{taken[0]['plant_name']}」使用")
@@ -941,99 +970,37 @@ class UnitProposeArgs(Args):
     action: Literal["create", "update"] = Field(description="create 新增機組；update 修改既有機組")
     unit: Optional[str] = Field(None, description="update 時要修改的機組名稱或代碼")
     plant: Optional[str] = Field(None, description="所屬電廠名稱或代碼；新增時有講才填，沒講就留空")
-    unit_code: Optional[str] = Field(None, description="機組代碼（英數、底線、連字號）；新增時有講才填，沒講就留空")
+    unit_code: Optional[str] = Field(None, description="機組代碼（英數、底線、連字號、#）；新增時有講才填，沒講就留空")
     unit_name: Optional[str] = Field(None, description="機組名稱；新增時有講才填，沒講就留空")
-    primary_fuel: Optional[str] = Field(None, description="主燃料名稱或代碼；新增時有講才填，沒講就留空")
-    secondary_fuel: Optional[str] = Field(None, description="次燃料名稱或代碼；填「無」代表清除")
     sort_order: Optional[int] = Field(None, description="排序")
-    capacity_mw: Optional[float] = Field(None, description="容量 MW；修改時代表從 effective_from 起的新容量")
-    status: Optional[Literal["test", "commercial"]] = Field(None, description="test 測試、commercial 商轉，新增預設 commercial")
-    effective_from: Optional[str] = Field(None, description="新容量或狀態的生效起日 YYYY-MM-DD，預設今天")
+    primary_fuel: Optional[str] = Field(None, description="虛擬機組不設燃料；若使用者要改燃料，改查實體機組")
+    secondary_fuel: Optional[str] = Field(None, description="虛擬機組不設燃料；若使用者要改燃料，改查實體機組")
+    capacity_mw: Optional[float] = Field(None, description="虛擬機組容量由實體機組加總")
+    status: Optional[Literal["test", "commercial"]] = Field(None, description="虛擬機組不設狀態")
+    effective_from: Optional[str] = Field(None, description="虛擬機組不設生效期間")
 
 
-def _period_body(period: dict, **overrides) -> dict:
-    body = {
-        "effective_from": period["effective_from"],
-        "effective_to": period.get("effective_to"),
-        "status": period["status"],
-        "capacity_mw": period.get("capacity_mw"),
-        "primary_fuel_id": period.get("primary_fuel_id"),
-        "secondary_fuel_id": period.get("secondary_fuel_id"),
-    }
-    body.update(overrides)
-    return body
-
-
-def _split_periods(
-    periods: list[dict],
-    start: date,
-    status: Optional[str],
-    capacity: Optional[float],
-    primary_fuel_id: Optional[str] = None,
-    secondary_fuel_id: Optional[str] = None,
-    fuel_set: bool = False,
-) -> list[dict]:
-    """從 start 起換成新的狀態、容量或燃料：切開涵蓋 start 的那一段，之後已有期間時不自動處理。"""
-    out: list[dict] = []
-    covering: Optional[dict] = None
-    for p in sorted(periods, key=lambda x: x["effective_from"]):
-        s, e = as_date(p["effective_from"]), as_date(p.get("effective_to")) or FAR_FUTURE
-        if s > start:
-            raise ToolFailure("PERIOD_AFTER", f"{p['effective_from']} 起已另有生效期間，請到表單調整期間")
-        if s <= start < e:
-            covering = p
-            if s < start:
-                out.append(_period_body(p, effective_to=start.isoformat()))
-            continue
-        out.append(_period_body(p))
-    if covering is None and not (status and capacity and (primary_fuel_id or fuel_set)):
-        raise ToolFailure("NO_PERIOD", f"{start.isoformat()} 沒有生效中的期間，請同時提供狀態、容量與主燃料")
-    if covering is None and not primary_fuel_id:
-        raise ToolFailure("NO_PERIOD", f"{start.isoformat()} 沒有生效中的期間，請同時提供狀態、容量與主燃料")
-    out.append(
-        {
-            "effective_from": start.isoformat(),
-            "effective_to": covering.get("effective_to") if covering else None,
-            "status": status or (covering["status"] if covering else "commercial"),
-            "capacity_mw": capacity if capacity is not None else covering["capacity_mw"],
-            "primary_fuel_id": primary_fuel_id or covering["primary_fuel_id"],
-            "secondary_fuel_id": secondary_fuel_id if fuel_set else (covering.get("secondary_fuel_id") if covering else None),
-        }
-    )
-    return sorted(out, key=lambda x: x["effective_from"])
+def _physical_period_fields(args: UnitProposeArgs) -> bool:
+    return bool(args.primary_fuel or args.secondary_fuel or args.capacity_mw is not None or args.status or args.effective_from)
 
 
 async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
     units = await power_units.alist_units()
     plants = await power_units.alist_plants()
-    fuels = await power_units.alist_fuels()
     current = _pick(units, args.unit, ("unit_code", "unit_name"), "機組") if args.action == "update" else None
     plant = _pick(plants, args.plant, ("plant_code", "plant_name"), "電廠") if args.plant else None
-    primary = _pick(fuels, args.primary_fuel, ("fuel_code", "fuel_name"), "主燃料") if args.primary_fuel else None
-    secondary: Optional[dict] = None
-    clear_secondary = bool(args.secondary_fuel) and args.secondary_fuel.strip().lower() in _CLEAR
-    if args.secondary_fuel and not clear_secondary:
-        secondary = _pick(fuels, args.secondary_fuel, ("fuel_code", "fuel_name"), "次燃料")
+    if args.action == "update" and _physical_period_fields(args):
+        raise ToolFailure(
+            "INVALID_ARGS",
+            "虛擬機組不設生效期間、狀態、燃料與容量。請到電廠機組管理修改底下的實體機組。",
+        )
     if current is None:
-        if args.capacity_mw is not None and not (0 < args.capacity_mw <= 100000):
-            raise ToolFailure("INVALID_ARGS", "容量必須大於 0")
-        code = _code_ok(args.unit_code, "機組代碼")
+        code = _code_ok(args.unit_code, "機組代碼", allow_hash=True)
         name = str(args.unit_name or "").strip() or None
         if code:
             taken = [u for u in units if u["unit_code"] == code]
             if taken:
                 raise ToolFailure("UNIT_EXISTS", f"機組代碼 {code} 已被「{taken[0]['unit_name']}」使用")
-        start = _day(args.effective_from, ctx.today)
-        period = {
-            "effective_from": start.isoformat(),
-            "effective_to": None,
-            "status": args.status or "commercial",
-            "capacity_mw": None,
-            "primary_fuel_id": primary["fuel_id"] if primary else None,
-            "secondary_fuel_id": secondary["fuel_id"] if secondary else None,
-        }
-        if period["secondary_fuel_id"] and period["secondary_fuel_id"] == period["primary_fuel_id"]:
-            raise ToolFailure("SECONDARY_SAME_AS_PRIMARY", "次燃料不可與主燃料相同")
         body = {
             "plant_id": plant["plant_id"] if plant else None,
             "unit_code": code or "",
@@ -1044,16 +1011,13 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
             "sort_order": args.sort_order if args.sort_order is not None else 0,
             "elec_ids": [],
             "tech_type_id": None,
-            "periods": [period],
         }
-        fuel_name = {f["fuel_id"]: f["fuel_name"] for f in fuels}
         diff = _diff_rows(
             [
                 ("電廠", None, plant["plant_name"] if plant else None),
                 ("代碼", None, body["unit_code"] or None),
                 ("名稱", None, body["unit_name"] or None),
                 ("排序", None, body["sort_order"]),
-                ("生效期間", None, _periods_text(body["periods"], True, fuel_name)),
             ]
         )
         title = f"新增機組「{name}」" if name else "新增機組"
@@ -1071,29 +1035,6 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
             )
         )
     base = current
-    periods = [_period_body(p) for p in base.get("periods") or []]
-    start = _day(args.effective_from, ctx.today)
-    covering = next(
-        (
-            p
-            for p in periods
-            if as_date(p["effective_from"]) <= start and start < (as_date(p.get("effective_to")) or FAR_FUTURE)
-        ),
-        None,
-    )
-    fuel_set = bool(args.secondary_fuel) or primary is not None
-    primary_id = primary["fuel_id"] if primary else (covering or {}).get("primary_fuel_id") or base.get("primary_fuel_id")
-    secondary_id = None if clear_secondary else (secondary["fuel_id"] if secondary else (covering or {}).get("secondary_fuel_id"))
-    if args.capacity_mw is not None or args.status or fuel_set:
-        periods = _split_periods(
-            periods,
-            start,
-            args.status,
-            args.capacity_mw,
-            primary_id,
-            secondary_id,
-            fuel_set=fuel_set or bool(secondary_id),
-        )
     body = {
         "plant_id": plant["plant_id"] if plant else base.get("plant_id"),
         "unit_code": args.unit_code or base.get("unit_code"),
@@ -1104,27 +1045,13 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
         "sort_order": args.sort_order if args.sort_order is not None else base.get("sort_order", 0),
         "elec_ids": list(base.get("elec_ids") or []),
         "tech_type_id": base.get("tech_type_id"),
-        "periods": periods,
     }
     if not body["unit_code"] or not body["unit_name"]:
         raise ToolFailure("INVALID_ARGS", "機組需要代碼與名稱，請向使用者確認")
-    if any(not p.get("primary_fuel_id") for p in body["periods"]):
-        raise ToolFailure("INVALID_ARGS", "每段生效期間都要有主燃料，請向使用者確認")
     body = _validate(UnitBody, body)
-    if any(p.get("secondary_fuel_id") == p.get("primary_fuel_id") for p in body["periods"]):
-        raise ToolFailure("SECONDARY_SAME_AS_PRIMARY", "次燃料不可與主燃料相同")
     taken = [u for u in units if u["unit_code"] == body["unit_code"] and u is not current]
     if taken:
         raise ToolFailure("UNIT_EXISTS", f"機組代碼 {body['unit_code']} 已被「{taken[0]['unit_name']}」使用")
-    try:
-        check_periods(body["periods"])
-    except ValueError as exc:
-        raise ToolFailure(str(exc), "生效期間不合規則（起日必填、迄日晚於起日、不可重疊）") from exc
-    target_plant = next(p for p in plants if p["plant_id"] == body["plant_id"])
-    for p in body["periods"]:
-        if not covered(as_date(p["effective_from"]), as_date(p.get("effective_to")) or FAR_FUTURE, target_plant["periods"]):
-            raise ToolFailure("UNIT_OUT_OF_PLANT", f"機組生效期間必須落在{target_plant['plant_name']}的生效期間內")
-    fuel_name = {f["fuel_id"]: f["fuel_name"] for f in fuels}
     plant_name = {p["plant_id"]: p["plant_name"] for p in plants}
     diff = _diff_rows(
         [
@@ -1132,11 +1059,6 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
             ("代碼", base.get("unit_code"), body["unit_code"]),
             ("名稱", base.get("unit_name"), body["unit_name"]),
             ("排序", base.get("sort_order"), body["sort_order"]),
-            (
-                "生效期間",
-                _periods_text(base.get("periods") or [], True, fuel_name) or None,
-                _periods_text(body["periods"], True, fuel_name),
-            ),
         ]
     )
     uid = current["unit_id"]
@@ -1489,7 +1411,7 @@ TOOLS: tuple[Tool, ...] = (
     Tool("outage_reserve", "備轉容量率", "查某年度某需求情境下，指定版本（預設 main）每天的日／夜尖峰備轉容量率、最低日與低於門檻的日子。問備轉、供電是否足夠、哪幾天不夠時用。", "power.outage.view", ReserveArgs, _outage_reserve),
     Tool("my_outage_workspace", "我的工作區", "查目前登入者在某年度大修排程工作區的狀態與未提交的變更。", "power.outage.view", YearArgs, _my_workspace),
     Tool("propose_plant", "電廠變更預覽", "使用者要新增或修改電廠時用。新增時不要追問細目，立刻呼叫；只帶使用者已說的欄位，缺的留空。工具會準備預設表單，使用者按前往填寫後再到表單儲存。修改既有電廠才產生確認預覽。", "power.unit.manage", PlantProposeArgs, _propose_plant, form_draft=True, form_subjects=("電廠",)),
-    Tool("propose_unit", "虛擬機組變更預覽", "使用者要新增或修改虛擬機組時用。新增時不要追問電廠、代碼、名稱或燃料，立刻呼叫；只帶使用者已說的欄位，缺的留空。容量由實體機組加總，不要追問。工具會準備預設表單，使用者按前往填寫後再到表單儲存。修改既有虛擬機組才產生確認預覽。", "power.unit.manage", UnitProposeArgs, _propose_unit, form_draft=True, form_subjects=("機組", "虛擬機組")),
+    Tool("propose_unit", "虛擬機組變更預覽", "使用者要新增或修改虛擬機組時用。新增時不要追問電廠、代碼或名稱，立刻呼叫；只帶使用者已說的欄位，缺的留空。虛擬機組不設生效期間、狀態、燃料與容量；容量由實體機組加總。工具會準備預設表單，使用者按前往填寫後再到表單儲存。修改既有虛擬機組才產生確認預覽。期間、狀態、燃料或容量請改實體機組。", "power.unit.manage", UnitProposeArgs, _propose_unit, form_draft=True, form_subjects=("機組", "虛擬機組")),
     Tool("propose_fuel", "燃料變更預覽", "使用者要新增或修改燃料時用：產生變更預覽，使用者按確認後才會生效。", "power.unit.manage", FuelProposeArgs, _propose_fuel),
     Tool("propose_outage_block", "大修方塊變更預覽", "使用者要在大修排程新增、移動或刪除某機組的大修方塊時用：產生只改本人工作區的預覽（不會 commit），使用者按確認後才會生效。新增與移動需要使用者給明確的起日與迄日；只說月份或期間不明時先問，不要呼叫。整台停機不要填 outage_mw。", "power.outage.edit", OutageProposeArgs, _propose_outage),
     Tool("list_users", "帳號清單", "列出系統帳號、姓名、角色與啟用狀態。", "admin.users", NoArgs, _list_users),
