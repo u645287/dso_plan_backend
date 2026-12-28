@@ -42,11 +42,11 @@ def _peak(
     threshold: float,
 ) -> dict:
     adj_sum = sum(a["mw"] for a in adjustments)
-    supply = round(units_mw + solar + wind + adj_sum, 2)
+    supply = round(units_mw + solar + wind + adj_sum, 6)
     rate = round((supply - load) / load * 100, 2)
     return {
         "load": load,
-        "units_mw": round(units_mw, 2),
+        "units_mw": round(units_mw, 6),
         "solar": solar,
         "wind": wind,
         "adjustments": adjustments,
@@ -160,8 +160,8 @@ def _one_day(
                 {
                     "unit_id": unit_id,
                     "unit_name": names.get(unit_id) or names.get(str(unit_id)),
-                    "capacity_mw": round(cap, 2),
-                    "deducted_mw": round(deducted, 2),
+                    "capacity_mw": round(cap, 6),
+                    "deducted_mw": round(deducted, 6),
                     "full": full,
                 }
             )
@@ -186,7 +186,7 @@ def _one_day(
             "min_peak": None,
             "short": False,
             "outages": outages,
-            "units_mw": round(units_mw, 2),
+            "units_mw": round(units_mw, 6),
             "threshold": threshold,
         }
 
@@ -219,6 +219,6 @@ def _one_day(
         "min_peak": min_peak,
         "short": day_peak["short"] or night_peak["short"],
         "outages": outages,
-        "units_mw": round(units_mw, 2),
+        "units_mw": round(units_mw, 6),
         "threshold": threshold,
     }

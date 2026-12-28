@@ -65,4 +65,12 @@ MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep("044", "044_region_scenarios.py", "建立區域情境與電廠引接縣市"),
     MigrationStep("045", "045_county_rename_cascade.py", "縣市改名同步更新電廠"),
     MigrationStep("046", "046_default_region_scenario.py", "國發會區域設為不可刪除的預設情境"),
+    MigrationStep("047", "047_capacity_three_decimals.py", "實體機組裝置容量保存至小數點後三位"),
+    MigrationStep("048", "048_capacity_five_decimals.py", "實體機組裝置容量保存至小數點後五位"),
+    MigrationStep("049", "049_capacity_six_decimals.py", "實體機組裝置容量保存至小數點後六位"),
+    MigrationStep("050", "050_virtual_unit_counties.py", "虛擬機組新增廠址縣市與引接縣市"),
+    MigrationStep("051", "051_county_rename_deferred.py", "縣市改名時同步更新電廠與機組"),
+    MigrationStep("052", "052_drop_virtual_unit_ownership.py", "移除虛擬機組權屬欄位"),
+    MigrationStep("053", "053_store_virtual_unit_counties.py", "虛擬機組直接保存縣市並移除覆寫標記"),
+    MigrationStep("054", "054_grid_connection.py", "電廠與虛擬機組新增電網並聯分類"),
 )

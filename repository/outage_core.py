@@ -14,7 +14,7 @@ ADJUST_FIELDS = ("name", "start", "end", "day_mw", "night_mw", "note")
 def _mw(value) -> Optional[float]:
     if value is None or value == "":
         return None
-    return round(float(value), 2)
+    return round(float(value), 6)
 
 
 def _unit_id(value):
@@ -119,7 +119,7 @@ def validate_blocks(
                 issues.append({"block_id": bid, "code": "BAD_MW", "message": "檢修容量必須大於 0"})
             elif cap is not None and mw > cap:
                 issues.append(
-                    {"block_id": bid, "code": "MW_OVER_CAPACITY", "message": f"檢修容量超過機組容量 {cap:g} MW"}
+                    {"block_id": bid, "code": "MW_OVER_CAPACITY", "message": "檢修容量超過機組容量 " + f"{cap:.6f}".rstrip("0").rstrip(".") + " MW"}
                 )
         per_unit.setdefault(b["unit_id"], []).append((start, end, bid))
     for spans in per_unit.values():

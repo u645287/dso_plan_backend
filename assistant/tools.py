@@ -21,7 +21,7 @@ from repository import assistant_sql as sqlq
 from repository import outage_core as core
 from repository import reserve_scenario as reserve
 from repository.periods import overlaps_year
-from schemas.power_schemas import FuelBody, PlantBody, UnitBody
+from schemas.power_schemas import UNIT_CODE_PATTERN, FuelBody, PlantBody, UnitBody
 
 SENSITIVE_KEYS = frozenset(
     {"password_hash", "key_hash", "token", "token_hash", "raw_key", "api_key", "secret", "refresh_token", "jti"}
@@ -337,7 +337,7 @@ def _sum_physical_capacity(unit: dict, day: date) -> Optional[float]:
         if cap is not None:
             total += cap
             found = True
-    return round(total, 2) if found else None
+    return round(total, 6) if found else None
 
 
 def _virtual_status(unit: dict, day: date) -> str:
@@ -409,7 +409,7 @@ async def _list_units(args: UnitArgs, ctx: ToolContext) -> ToolOutput:
         by_status[r["status"]] = by_status.get(r["status"], 0) + 1
         total_mw += r["capacity_mw"] or 0
     return ToolOutput(
-        {"on_date": day.isoformat(), "unit_count": len(rows), "count_by_status": by_status, "total_capacity_mw": round(total_mw, 2)},
+        {"on_date": day.isoformat(), "unit_count": len(rows), "count_by_status": by_status, "total_capacity_mw": round(total_mw, 6)},
         rows=rows,
         columns=[
             ("plant_name", "電廠"),
@@ -621,7 +621,7 @@ async def _outage_blocks(args: BlockArgs, _ctx: ToolContext) -> ToolOutput:
             "range": f"{lo.isoformat()}～{hi.isoformat()}（迄日不含）",
             "block_count": len(rows),
             "unit_count": len({(r["plant_name"], r["unit_name"]) for r in rows}),
-            "sum_outage_mw": round(total_mw, 2),
+            "sum_outage_mw": round(total_mw, 6),
             "note": "end_exclusive 為迄日不含；partial=true 代表只檢修部分容量",
         },
         rows=rows,
@@ -813,7 +813,7 @@ def _periods_text(periods: list[dict], with_unit: bool, fuel_name: Optional[dict
         if with_unit:
             span += f" {STATUS_LABELS.get(p.get('status'), p.get('status') or '')}".rstrip()
             if p.get("capacity_mw") is not None:
-                span += f" {float(p['capacity_mw']):g} MW"
+                span += f" {float(p['capacity_mw']):.6f}".rstrip("0").rstrip(".") + " MW"
             if fuel_name and p.get("primary_fuel_id"):
                 span += f" {fuel_name.get(p['primary_fuel_id'], '')}"
                 if p.get("secondary_fuel_id"):
@@ -871,9 +871,9 @@ def _code_ok(value: Optional[str], what: str, allow_hash: bool = False) -> Optio
     text = str(value or "").strip()
     if not text:
         return None
-    pattern = r"[A-Za-z0-9_#-]{1,32}" if allow_hash else r"[A-Za-z0-9_-]{1,32}"
+    pattern = UNIT_CODE_PATTERN if allow_hash else r"[A-Za-z0-9_-]{1,32}"
     if not re.fullmatch(pattern, text):
-        allowed = "英數、底線、連字號或 #" if allow_hash else "英數、底線或連字號"
+        allowed = "英數、底線、連字號、# 或 &" if allow_hash else "英數、底線或連字號"
         raise ToolFailure("INVALID_ARGS", f"{what}只能用{allowed}，最長 32 字")
     return text
 
@@ -937,7 +937,7 @@ async def _propose_plant(args: PlantProposeArgs, ctx: ToolContext) -> ToolOutput
         "periods": [{"effective_from": p["effective_from"], "effective_to": p.get("effective_to")} for p in base["periods"]],
     }
     body = _validate(PlantBody, body)
-    for key in ("county", "grid_county", "grid_county_reason"):
+    for key in ("county", "grid_county", "grid_county_reason", "grid_connection"):
         body.pop(key, None)
     taken = [p for p in plants if p["plant_code"] == body["plant_code"] and p is not current]
     if taken:
@@ -970,7 +970,7 @@ class UnitProposeArgs(Args):
     action: Literal["create", "update"] = Field(description="create 新增機組；update 修改既有機組")
     unit: Optional[str] = Field(None, description="update 時要修改的機組名稱或代碼")
     plant: Optional[str] = Field(None, description="所屬電廠名稱或代碼；新增時有講才填，沒講就留空")
-    unit_code: Optional[str] = Field(None, description="機組代碼（英數、底線、連字號、#）；新增時有講才填，沒講就留空")
+    unit_code: Optional[str] = Field(None, description="機組代碼（英數、底線、連字號、#、&）；新增時有講才填，沒講就留空")
     unit_name: Optional[str] = Field(None, description="機組名稱；新增時有講才填，沒講就留空")
     sort_order: Optional[int] = Field(None, description="排序")
     primary_fuel: Optional[str] = Field(None, description="虛擬機組不設燃料；若使用者要改燃料，改查實體機組")
@@ -1005,7 +1005,6 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
             "plant_id": plant["plant_id"] if plant else None,
             "unit_code": code or "",
             "unit_name": name or "",
-            "ownership": "own",
             "review_pending": False,
             "review_note": None,
             "sort_order": args.sort_order if args.sort_order is not None else 0,
@@ -1039,7 +1038,6 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
         "plant_id": plant["plant_id"] if plant else base.get("plant_id"),
         "unit_code": args.unit_code or base.get("unit_code"),
         "unit_name": args.unit_name or base.get("unit_name"),
-        "ownership": base.get("ownership") or "own",
         "review_pending": bool(base.get("review_pending")),
         "review_note": base.get("review_note"),
         "sort_order": args.sort_order if args.sort_order is not None else base.get("sort_order", 0),
@@ -1049,6 +1047,8 @@ async def _propose_unit(args: UnitProposeArgs, ctx: ToolContext) -> ToolOutput:
     if not body["unit_code"] or not body["unit_name"]:
         raise ToolFailure("INVALID_ARGS", "機組需要代碼與名稱，請向使用者確認")
     body = _validate(UnitBody, body)
+    for key in ("county", "grid_county", "grid_county_reason", "grid_connection"):
+        body.pop(key, None)
     taken = [u for u in units if u["unit_code"] == body["unit_code"] and u is not current]
     if taken:
         raise ToolFailure("UNIT_EXISTS", f"機組代碼 {body['unit_code']} 已被「{taken[0]['unit_name']}」使用")

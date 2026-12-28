@@ -283,14 +283,31 @@ async def arename_county(county_id: int, name: str) -> dict:
     name = _name(name).replace("台", "臺")
     async with db_manager.atransaction() as tx:
         await lock_regions(tx, write=True)
-        if not await tx.query("SELECT 1 FROM county WHERE county_id = :id FOR UPDATE", {"id": county_id}):
+        current = await tx.query(
+            "SELECT county_name FROM county WHERE county_id = :id FOR UPDATE", {"id": county_id}
+        )
+        if not current:
             raise ValueError("COUNTY_NOT_FOUND")
         if await tx.query(
             "SELECT 1 FROM county WHERE county_name = :n AND county_id <> :id",
             {"n": name, "id": county_id},
         ):
             raise ValueError("COUNTY_EXISTS")
-        return await tx.execute_returning(
+        old = current[0]["county_name"]
+        constraints = "plant_county_fk, plant_grid_county_fkey, unit_county_fkey, unit_grid_county_fkey"
+        if old != name:
+            await tx.execute(f"SET CONSTRAINTS {constraints} DEFERRED")
+            for table in ("plant", "unit"):
+                await tx.execute(
+                    f"""
+                    UPDATE {table} SET
+                        county = CASE WHEN county = :old THEN :n ELSE county END,
+                        grid_county = CASE WHEN grid_county = :old THEN :n ELSE grid_county END
+                    WHERE county = :old OR grid_county = :old
+                    """,
+                    {"old": old, "n": name},
+                )
+        result = await tx.execute_returning(
             """
             UPDATE county SET county_name = :n, updated_at = now()
             WHERE county_id = :id
@@ -298,6 +315,9 @@ async def arename_county(county_id: int, name: str) -> dict:
             """,
             {"n": name, "id": county_id},
         )
+        if old != name:
+            await tx.execute(f"SET CONSTRAINTS {constraints} IMMEDIATE")
+        return result
 
 
 async def amove_county(county_id: int, scenario_id: int, region_code: Optional[str]) -> dict:
@@ -350,7 +370,12 @@ async def adelete_county(county_id: int) -> dict:
             raise ValueError("COUNTY_NOT_FOUND")
         name = rows[0]["county_name"]
         if await tx.query(
-            "SELECT 1 FROM plant WHERE county = :n OR grid_county = :g LIMIT 1",
+            """
+            SELECT 1 FROM plant WHERE county = :n OR grid_county = :g
+            UNION ALL
+            SELECT 1 FROM unit WHERE county = :n OR grid_county = :g
+            LIMIT 1
+            """,
             {"n": name, "g": name},
         ):
             raise ValueError("COUNTY_IN_USE")

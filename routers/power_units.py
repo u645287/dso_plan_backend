@@ -52,7 +52,7 @@ _ERRORS = {
     "INVALID_DATE": (400, "日期格式錯誤"),
     "PLANT_CODE_INVALID": (400, "電廠代碼格式錯誤"),
     "PLANT_COUNTY_REQUIRED": (400, "請先選擇廠址縣市"),
-    "PLANT_COUNTY_INVALID": (400, "電廠的廠址縣市或引接縣市不正確"),
+    "PLANT_COUNTY_INVALID": (400, "廠址縣市或引接縣市不正確"),
     "PLANT_GRID_COUNTY_REASON_REQUIRED": (400, "引接縣市與廠址縣市不同時必須填寫原因"),
     "SCENARIO_EXISTS": (400, "情境名稱已存在"),
     "SCENARIO_NOT_FOUND": (404, "情境不存在"),
@@ -65,7 +65,7 @@ _ERRORS = {
     "REGION_IN_USE": (400, "此區域仍有縣市，無法刪除"),
     "COUNTY_EXISTS": (400, "此縣市已存在"),
     "COUNTY_NOT_FOUND": (404, "縣市不存在"),
-    "COUNTY_IN_USE": (400, "仍有電廠使用此縣市，無法刪除"),
+    "COUNTY_IN_USE": (400, "仍有電廠或機組使用此縣市，無法刪除"),
     "UNIT_CODE_INVALID": (400, "機組代碼格式錯誤"),
     "GDIS_UNIT_ID_INVALID": (400, "GDIS UnitID 格式錯誤"),
     "GDIS_UNIT_ID_EXISTS": (400, "GDIS UnitID 已存在"),
@@ -275,7 +275,7 @@ async def delete_county(county_id: IdPath, request: Request, user: dict = Depend
 
 def _plant_data(body: PlantBody) -> dict:
     data = body.model_dump()
-    for key in ("county", "grid_county", "grid_county_reason"):
+    for key in ("county", "grid_county", "grid_county_reason", "grid_connection"):
         if key not in body.model_fields_set:
             data.pop(key, None)
     return data
@@ -286,7 +286,7 @@ async def _audit_plant(user: dict, action: str, row: dict, request: Request) -> 
         user["account"],
         action,
         target=row["plant_code"],
-        detail={k: row.get(k) for k in ("county", "grid_county", "grid_county_reason")},
+        detail={k: row.get(k) for k in ("county", "grid_county", "grid_county_reason", "grid_connection")},
         ip=_ip(request),
     )
 
@@ -390,10 +390,18 @@ async def list_units(user: dict = Depends(require_permission(_PERM))):
     return ok(await repo.alist_units())
 
 
+def _unit_data(body: UnitBody) -> dict:
+    data = body.model_dump()
+    for key in ("county", "grid_county", "grid_county_reason", "grid_connection"):
+        if key not in body.model_fields_set:
+            data.pop(key, None)
+    return data
+
+
 @router.post("/power/units")
 async def create_unit(body: UnitBody, request: Request, user: dict = Depends(require_permission(_PERM))):
     try:
-        row = await repo.acreate_unit(body.model_dump())
+        row = await repo.acreate_unit(_unit_data(body))
     except ValueError as exc:
         _raise(exc)
     await _audit(user, "unit_create", body.unit_code, request)
@@ -406,7 +414,7 @@ async def _save_unit_with_physical(
     try:
         row = await repo.asave_unit_with_physical(
             unit_id,
-            body.unit.model_dump(),
+            _unit_data(body.unit),
             [p.model_dump() for p in body.physical_units],
             body.delete_physical_unit_ids,
         )
@@ -452,7 +460,7 @@ async def update_unit(
     unit_id: IdPath, body: UnitBody, request: Request, user: dict = Depends(require_permission(_PERM))
 ):
     try:
-        row = await repo.aupdate_unit(unit_id, body.model_dump())
+        row = await repo.aupdate_unit(unit_id, _unit_data(body))
     except ValueError as exc:
         _raise(exc)
     await _audit(user, "unit_update", body.unit_code, request)

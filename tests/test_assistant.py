@@ -567,7 +567,7 @@ def test_preview_guards_and_form_placeholders():
                 "propose_unit",
                 {
                     "action": "create",
-                    "unit_code": "機組代碼（英數、底線、連字號、#）；新增時有講才填，沒講就留空",
+                    "unit_code": "機組代碼（英數、底線、連字號、#、&）；新增時有講才填，沒講就留空",
                     "unit_name": "機組名稱；新增時有講才填，沒講就留空",
                 },
                 power,

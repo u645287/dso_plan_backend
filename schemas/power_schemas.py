@@ -1,6 +1,7 @@
+from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal, Optional
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from schemas.base import StrictModel
 
@@ -36,6 +37,7 @@ class PlantBody(StrictModel):
     county: Optional[str] = Field(None, max_length=16)
     grid_county: Optional[str] = Field(None, max_length=16)
     grid_county_reason: Optional[str] = Field(None, max_length=500)
+    grid_connection: Literal["main", "isolated"] = "main"
 
 
 class RegionScenarioBody(StrictModel):
@@ -75,24 +77,49 @@ class PhysicalPeriod(StrictModel):
     effective_to: Optional[DateStr] = None
     status: Literal["test", "commercial"]
     capacity_mw: float = Field(gt=0, le=100000)
+
+    @field_validator("capacity_mw", mode="before")
+    @classmethod
+    def capacity_precision(cls, value):
+        try:
+            number = Decimal(str(value))
+        except (InvalidOperation, ValueError):
+            return value
+        if number.is_finite() and number != 0:
+            digits = list(number.as_tuple().digits)
+            exponent = number.as_tuple().exponent
+            while exponent < 0 and digits and digits[-1] == 0:
+                digits.pop()
+                exponent += 1
+            if exponent < -6:
+                raise ValueError("容量最多只能填到小數點後六位")
+        return value
     primary_fuel_id: Id
     secondary_fuel_id: Optional[Id] = None
 
 
+UNIT_CODE_PATTERN = r"^[A-Za-z0-9_#&-]{1,32}$"
+
+
 class UnitBody(StrictModel):
     plant_id: Id
-    unit_code: str = Field(pattern=r"^[A-Za-z0-9_#-]{1,32}$")
+    unit_code: str = Field(pattern=UNIT_CODE_PATTERN)
     unit_name: str = Field(min_length=1, max_length=64)
-    ownership: Literal["own", "ipp"] = "own"
+    # 相容舊請求；權屬僅由電廠維護。
+    ownership: Optional[Literal["own", "ipp"]] = Field(None, exclude=True)
     review_pending: bool = False
     review_note: Optional[str] = Field(None, max_length=500)
     sort_order: int = 0
     tech_type_id: Optional[Id] = None
     elec_ids: list[str] = []
+    county: Optional[str] = Field(None, max_length=16)
+    grid_county: Optional[str] = Field(None, max_length=16)
+    grid_county_reason: Optional[str] = Field(None, max_length=500)
+    grid_connection: Literal["main", "isolated"] = "main"
 
 
 class PhysicalUnitBody(StrictModel):
-    physical_code: str = Field(pattern=r"^[A-Za-z0-9_#-]{1,32}$")
+    physical_code: str = Field(pattern=UNIT_CODE_PATTERN)
     physical_name: str = Field(min_length=1, max_length=64)
     tech_type_id: Optional[Id] = None
     sort_order: int = 0

@@ -96,7 +96,7 @@ async def aunit_counts(today: date) -> dict:
         "plant_count": int(plants[0]["n"]),
         "unit_count": len(by_unit),
         "status_counts": counts,
-        "commercial_mw": round(commercial_mw, 2),
+        "commercial_mw": round(commercial_mw, 6),
     }
 
 

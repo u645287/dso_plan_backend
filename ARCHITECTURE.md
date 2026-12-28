@@ -169,7 +169,7 @@ dso_plan/
 
 ### 7.4.1 電廠／虛擬機組／實體機組／燃料主檔與 GDIS 查詢
 
-- 燃料維持 12 種；大修豁免與顏色只看實體機組該段期間的主燃料。主燃料、次燃料跟實體機組的 `effective_from`／`effective_to` 一起填。虛擬機組記 `unit.ownership`、`unit.review_pending`、`unit.review_note`、技術類別。人工勾選待確認時可自行填寫理由。取消待確認時清空理由。
+- 燃料維持 12 種；大修豁免與顏色只看實體機組該段期間的主燃料。主燃料、次燃料跟實體機組的 `effective_from`／`effective_to` 一起填。權屬由電廠維護。虛擬機組記 `unit.review_pending`、`unit.review_note`、技術類別。人工勾選待確認時可自行填寫理由。取消待確認時清空理由。
 - 原機組改稱虛擬機組，表仍為 `unit`。虛擬機組底下掛實體機組 `physical_unit`。大部分一對一；複循環一對多，實體機組就是 GT／ST。
 - 虛擬機組填代碼、名稱、所有權、待確認、技術類別。虛擬機組不設生效期間、狀態、燃料與容量；容量由實體機組加總，狀態與燃料由底下實體機組的生效期間帶出。實體機組填期間、狀態、技術類別、燃料、容量。實體機組期間必須落在電廠生效期間內。
 - `unit.unit_code` 只當顯示碼。GDIS `UnitID`、`UNIT_NUMBER` 與角色留在 `gdis_unit_link`，掛虛擬機組。`gdis_unit_id` 是主鍵；非空的 `unit_number` 全域唯一。刪除虛擬機組時對照列 `unit_id` 設為空，不刪對照。
