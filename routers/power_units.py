@@ -1,12 +1,14 @@
-from typing import Annotated
+from datetime import date
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Path, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 
 from api_response import ApiError, ok
 from config import get_settings
 from dependencies.auth import require_permission
 from repository import audit as audit_repo
 from repository import gdis_query
+from repository import power_pages
 from repository import power_units as repo
 from repository import regions as regions_repo
 from schemas.power_schemas import (
@@ -81,6 +83,7 @@ _ERRORS = {
     "PERIOD_CAPACITY_REQUIRED": (400, "實體機組每段生效期間都要填容量"),
     "GDIS_CONFIG_INVALID": (400, "GDIS 資料表或欄名設定無效"),
     "GDIS_DRIVER_MISSING": (500, "尚未安裝 GDIS SQL Server 驅動"),
+    "GDIS_SNAPSHOT_EXPIRED": (410, "未註冊清單已過期，請再按「重查」"),
 }
 
 
@@ -289,6 +292,95 @@ async def _audit_plant(user: dict, action: str, row: dict, request: Request) -> 
         detail={k: row.get(k) for k in ("county", "grid_county", "grid_county_reason", "grid_connection")},
         ip=_ip(request),
     )
+
+
+PageNumber = Annotated[int, Query(ge=1, le=1000000)]
+PageSize = Annotated[int, Query(ge=1, le=100)]
+SearchText = Annotated[str, Query(max_length=200)]
+StatusFilter = Literal["test", "commercial", "not_online", "retired"] | None
+GridFilter = Literal["main", "isolated"] | None
+
+
+@router.get("/power/pages/plants")
+async def list_plants_page(
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
+    q: SearchText = "",
+    status: StatusFilter = None,
+    grid_connection: GridFilter = None,
+    day: date | None = None,
+    user: dict = Depends(require_permission(_PERM)),
+):
+    return ok(await power_pages.alist_plants_page(
+        page=page, page_size=page_size, q=q, status=status,
+        grid_connection=grid_connection, day=day,
+    ))
+
+
+@router.get("/power/pages/units")
+async def list_units_page(
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
+    q: SearchText = "",
+    status: StatusFilter = None,
+    grid_connection: GridFilter = None,
+    plant_id: Annotated[int | None, Query(ge=1)] = None,
+    pending_only: bool = False,
+    day: date | None = None,
+    user: dict = Depends(require_permission(_PERM)),
+):
+    return ok(await power_pages.alist_units_page(
+        page=page, page_size=page_size, q=q, status=status,
+        grid_connection=grid_connection, plant_id=plant_id,
+        pending_only=pending_only, day=day,
+    ))
+
+
+@router.get("/power/options/plants")
+async def list_plant_options(user: dict = Depends(require_permission(_PERM))):
+    return ok(await repo.alist_plants(include_counts=False))
+
+
+@router.get("/power/options/units")
+async def list_unit_options(user: dict = Depends(require_permission(_PERM))):
+    return ok(await power_pages.alist_unit_options())
+
+
+@router.get("/power/units/{unit_id}")
+async def get_unit(unit_id: IdPath, user: dict = Depends(require_permission(_PERM))):
+    rows = await repo.alist_units(str(unit_id))
+    if not rows:
+        _raise(ValueError("UNIT_NOT_FOUND"))
+    return ok(rows[0])
+
+
+@router.post("/power/pages/unregistered/refresh")
+async def refresh_unregistered_page(
+    request: Request,
+    page_size: PageSize = 20,
+    user: dict = Depends(require_permission(_PERM)),
+):
+    try:
+        data = await gdis_query.arefresh_unregistered_page(user["account"], page_size)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "gdis_unregistered_refresh", data.get("reason") or "ok", request)
+    return ok(data, "已重查未註冊清單" if data.get("connected") else "尚未取得 GDIS 清單")
+
+
+@router.get("/power/pages/unregistered")
+async def list_unregistered_page(
+    snapshot: Annotated[str, Query(min_length=1, max_length=100)],
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
+    q: SearchText = "",
+    user: dict = Depends(require_permission(_PERM)),
+):
+    try:
+        data = await gdis_query.aunregistered_page(user["account"], snapshot, page, page_size, q)
+    except ValueError as exc:
+        _raise(exc)
+    return ok(data)
 
 
 @router.get("/power/plants")

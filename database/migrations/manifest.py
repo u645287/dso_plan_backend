@@ -73,4 +73,5 @@ MIGRATIONS: tuple[MigrationStep, ...] = (
     MigrationStep("052", "052_drop_virtual_unit_ownership.py", "移除虛擬機組權屬欄位"),
     MigrationStep("053", "053_store_virtual_unit_counties.py", "虛擬機組直接保存縣市並移除覆寫標記"),
     MigrationStep("054", "054_grid_connection.py", "電廠與虛擬機組新增電網並聯分類"),
+    MigrationStep("055", "055_unit_plant_index.py", "機組新增所屬電廠索引"),
 )

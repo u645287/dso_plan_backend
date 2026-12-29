@@ -185,18 +185,40 @@ async def _plant_periods(tx, plant_id: str) -> list[dict]:
     return [_period_out(r) for r in rows]
 
 
-async def alist_plants() -> list[dict]:
+def _id_list(ids: list) -> str:
+    return ",".join(str(int(i)) for i in ids)
+
+
+async def alist_plants(plant_ids: Optional[list[int]] = None, include_counts: bool = True) -> list[dict]:
+    if plant_ids is not None and not plant_ids:
+        return []
+    params = {"ids": _id_list(plant_ids)} if plant_ids is not None else None
+    where = "WHERE p.plant_id = ANY(CAST(string_to_array(:ids, ',') AS bigint[]))" if params else ""
+    period_where = "WHERE plant_id = ANY(CAST(string_to_array(:ids, ',') AS bigint[]))" if params else ""
+    if include_counts:
+        count_filter = "WHERE plant_id = ANY(CAST(string_to_array(:ids, ',') AS bigint[]))" if params else ""
+        count_sql = "COALESCE(c.unit_count, 0)"
+        count_join = f"""LEFT JOIN (
+            SELECT plant_id, count(*) AS unit_count FROM unit {count_filter} GROUP BY plant_id
+        ) c ON c.plant_id = p.plant_id"""
+    else:
+        count_sql = "0"
+        count_join = ""
     plants = await db_manager.aquery(
-        """
+        f"""
         SELECT p.plant_id, p.plant_code, p.plant_name, p.ownership, p.sort_order,
                p.county, p.grid_county, p.grid_county_reason, p.grid_connection,
-               (SELECT count(*) FROM unit u WHERE u.plant_id = p.plant_id) AS unit_count
+               {count_sql} AS unit_count
         FROM plant p
+        {count_join}
+        {where}
         ORDER BY p.sort_order, p.plant_code
-        """
+        """,
+        params,
     )
     periods = await db_manager.aquery(
-        "SELECT plant_id, effective_from, effective_to FROM plant_period ORDER BY effective_from"
+        f"SELECT plant_id, effective_from, effective_to FROM plant_period {period_where} ORDER BY effective_from",
+        params,
     )
     by_plant: dict[str, list[dict]] = {}
     for r in periods:
@@ -352,25 +374,36 @@ JOIN plant p ON p.plant_id = u.plant_id
 LEFT JOIN unit_tech_type tt ON tt.tech_type_id = u.tech_type_id
 """
 
-async def alist_units(unit_id: Optional[str] = None) -> list[dict]:
+async def alist_units(unit_id: Optional[str] = None, unit_ids: Optional[list[int]] = None) -> list[dict]:
+    if unit_ids is not None and not unit_ids:
+        return []
     where = "WHERE u.unit_id = :id" if unit_id else ""
     params = {"id": unit_id} if unit_id else None
+    if unit_ids is not None:
+        where = "WHERE u.unit_id = ANY(CAST(string_to_array(:ids, ',') AS bigint[]))"
+        params = {"ids": _id_list(unit_ids)}
     units = await db_manager.aquery(
         f"{_UNIT_SQL} {where} ORDER BY p.sort_order, p.plant_code, u.sort_order, u.unit_code", params
     )
+    filtered = bool(unit_id) or unit_ids is not None
+    if filtered and not units:
+        return []
+    child_params = {"ids": _id_list([u["unit_id"] for u in units])} if filtered else None
+    child_filter = "unit_id = ANY(CAST(string_to_array(:ids, ',') AS bigint[]))" if filtered else "TRUE"
     meters = await db_manager.aquery(
-        "SELECT unit_id, elec_id FROM unit_meter ORDER BY elec_id"
+        f"SELECT unit_id, elec_id FROM unit_meter WHERE {child_filter} ORDER BY elec_id", child_params
     )
     meters_by: dict[str, list[str]] = {}
     for r in meters:
         meters_by.setdefault(r["unit_id"], []).append(r["elec_id"])
     links = await db_manager.aquery(
-        """
+        f"""
         SELECT unit_id, gdis_unit_id, unit_number, link_role, unit_name
         FROM gdis_unit_link
-        WHERE unit_id IS NOT NULL
+        WHERE unit_id IS NOT NULL AND {child_filter}
         ORDER BY link_role, gdis_unit_id
-        """
+        """,
+        child_params,
     )
     links_by: dict[Any, list[dict]] = {}
     for r in links:
@@ -388,7 +421,7 @@ async def alist_units(unit_id: Optional[str] = None) -> list[dict]:
         u["elec_ids"] = meters_by.get(u["unit_id"], [])
         u["gdis_links"] = links_by.get(u["unit_id"], [])
         apply_fuel_snapshot(u, None)
-    await _attach_physical_units(units, today)
+    await _attach_physical_units(units, today, filtered=filtered)
     return units
 
 
@@ -845,7 +878,13 @@ def _sum_capacity(physical_units: list[dict], day: date) -> Optional[float]:
     return round(total, 6) if found else None
 
 
-async def alist_physical_units(unit_id: Optional[int] = None, physical_unit_id: Optional[int] = None) -> list[dict]:
+async def alist_physical_units(
+    unit_id: Optional[int] = None,
+    physical_unit_id: Optional[int] = None,
+    unit_ids: Optional[list[int]] = None,
+) -> list[dict]:
+    if unit_ids is not None and not unit_ids:
+        return []
     where = []
     params: dict = {}
     if unit_id:
@@ -854,12 +893,25 @@ async def alist_physical_units(unit_id: Optional[int] = None, physical_unit_id: 
     if physical_unit_id:
         where.append("pu.physical_unit_id = :pid")
         params["pid"] = physical_unit_id
+    if unit_ids is not None:
+        where.append("pu.unit_id = ANY(CAST(string_to_array(:ids, ',') AS bigint[]))")
+        params["ids"] = _id_list(unit_ids)
     clause = ("WHERE " + " AND ".join(where)) if where else ""
     rows = await db_manager.aquery(
         f"{_PHYSICAL_SQL} {clause} ORDER BY p.sort_order, u.unit_code, pu.sort_order, pu.physical_code",
         params or None,
     )
-    periods = await db_manager.aquery(f"{_PHYSICAL_PERIOD_SQL} ORDER BY pup.effective_from")
+    if where:
+        if not rows:
+            return []
+        periods = await db_manager.aquery(
+            f"""{_PHYSICAL_PERIOD_SQL}
+            WHERE pup.physical_unit_id = ANY(CAST(string_to_array(:physical_ids, ',') AS bigint[]))
+            ORDER BY pup.effective_from""",
+            {"physical_ids": _id_list([r["physical_unit_id"] for r in rows])},
+        )
+    else:
+        periods = await db_manager.aquery(f"{_PHYSICAL_PERIOD_SQL} ORDER BY pup.effective_from")
     by: dict = {}
     for r in periods:
         by.setdefault(r["physical_unit_id"], []).append(_period_out(r))
@@ -872,8 +924,8 @@ async def alist_physical_units(unit_id: Optional[int] = None, physical_unit_id: 
     return rows
 
 
-async def _attach_physical_units(units: list[dict], today: date) -> None:
-    physical = await alist_physical_units()
+async def _attach_physical_units(units: list[dict], today: date, filtered: bool = False) -> None:
+    physical = await alist_physical_units(unit_ids=[u["unit_id"] for u in units]) if filtered else await alist_physical_units()
     by: dict = {}
     for row in physical:
         by.setdefault(row["unit_id"], []).append(row)
