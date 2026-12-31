@@ -48,22 +48,41 @@ async def aget_conversation(user_id: str, conversation_id: str) -> Optional[dict
     return rows[0] if rows else None
 
 
-async def alist_messages(conversation_id: str) -> list[dict]:
-    return await db_manager.aquery(
+async def alist_messages(conversation_id: str, limit: int = 80, before_id: Optional[int] = None) -> dict:
+    limit = min(max(int(limit), 1), 100)
+    params: dict = {"c": conversation_id, "n": limit}
+    before = ""
+    if before_id:
+        before = "AND message_id < :before"
+        params["before"] = int(before_id)
+    rows = await db_manager.aquery(
         f"""
-        SELECT {_MSG_COLS} FROM assistant_message
-        WHERE conversation_id = :c
-        ORDER BY created_at
+        SELECT {_MSG_COLS} FROM (
+            SELECT {_MSG_COLS} FROM assistant_message
+            WHERE conversation_id = :c {before}
+            ORDER BY created_at DESC, message_id DESC
+            LIMIT :n
+        ) recent
+        ORDER BY created_at, message_id
         """,
+        params,
+    )
+    total_rows = await db_manager.aquery(
+        "SELECT count(*) AS n FROM assistant_message WHERE conversation_id = :c",
         {"c": conversation_id},
     )
+    return {
+        "items": rows,
+        "total": int(total_rows[0]["n"]),
+        "has_more": (len(rows) == limit) if before_id else int(total_rows[0]["n"]) > len(rows),
+    }
 
 
 async def arecent_history(conversation_id: str, turns: int) -> list[dict]:
     rows = await db_manager.aquery(
         """
-        SELECT role, content FROM (
-            SELECT role, content, created_at FROM assistant_message
+        SELECT role, content, tool_trace FROM (
+            SELECT role, content, tool_trace, created_at FROM assistant_message
             WHERE conversation_id = :c
             ORDER BY created_at DESC
             LIMIT :n
@@ -71,7 +90,7 @@ async def arecent_history(conversation_id: str, turns: int) -> list[dict]:
         """,
         {"c": conversation_id, "n": max(turns, 0) * 2},
     )
-    return [{"role": r["role"], "content": r["content"]} for r in rows]
+    return [{"role": r["role"], "content": r["content"], "tool_trace": r.get("tool_trace") or []} for r in rows]
 
 
 async def aupdate_conversation(

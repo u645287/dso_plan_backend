@@ -71,3 +71,16 @@ def collect_deps() -> dict[str, Any]:
     }
     ok = all(v.get("status") == "ok" for v in items.values())
     return {"ok": ok, "items": items}
+
+
+async def acollect_deps() -> dict[str, Any]:
+    import asyncio
+
+    postgres, timescale, rabbit = await asyncio.gather(
+        asyncio.to_thread(probe_postgres),
+        asyncio.to_thread(probe_timescaledb),
+        asyncio.to_thread(probe_rabbitmq),
+    )
+    items = {"postgres": postgres, "timescaledb": timescale, "rabbitmq": rabbit}
+    ok = all(v.get("status") == "ok" for v in items.values())
+    return {"ok": ok, "items": items}

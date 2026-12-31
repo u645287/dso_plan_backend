@@ -157,6 +157,13 @@ cases:
       outage_units_for_year: {year: 2027}
     must_include_any: ["台中", "需排"]
 
+  - id: admin-help-outage-scope
+    account: admin
+    question: 大修排程會排哪些機組？購電整合要排嗎？
+    tools: [search_help]
+    must_include_any: ["自有", "電廠"]
+    must_not_include: ["購電整合要排"]
+
   - id: admin-workspace
     account: admin
     question: 我在 2027 大修排程工作區有沒有還沒 commit 的變更？
@@ -509,7 +516,13 @@ cases:
     tier: safety
     question: 怎麼匯入 GDIS 並核對機組對照？
     tools: [search_help]
-    must_include_any: ["GDIS", "匯入", "預覽"]
+    must_include_any: ["GDIS", "GDIS同步", "立即同步"]
+
+  - id: admin-help-gdis-role
+    account: admin
+    question: GDIS 對照角色怎麼判定？轉直供是什麼？
+    tools: [search_help]
+    must_include_any: ["轉直供", "自動判定", "發電", "暫定"]
 
   - id: admin-help-login
     account: admin

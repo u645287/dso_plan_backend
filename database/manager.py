@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import uuid
+import asyncio
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from typing import Any, List, Optional, Sequence, Union
@@ -219,6 +220,14 @@ class DatabaseManager:
         except Exception:
             return False
 
+    async def awarm(self, n: int = 2) -> None:
+        count = max(int(n), 1)
+
+        async def _one():
+            await self.aquery("SELECT 1 AS ok")
+
+        await asyncio.gather(*[_one() for _ in range(count)])
+
     def dispose(self, close: bool = False) -> None:
         self.engine.dispose(close=close)
 
@@ -269,6 +278,13 @@ class _ATx:
             result = await self._conn.execute(stmt)
         else:
             result = await self._conn.execute(stmt, self._m._adapt_params(params))
+        rc = result.rowcount
+        return rc if rc and rc > 0 else 0
+
+    async def execute_many(self, sql: str, rows: list[dict]) -> int:
+        if not rows:
+            return 0
+        result = await self._conn.execute(self._m._stmt(sql), [self._m._adapt_params(row) for row in rows])
         rc = result.rowcount
         return rc if rc and rc > 0 else 0
 

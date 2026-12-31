@@ -138,3 +138,77 @@ def test_default_threshold_and_short():
     assert july["day"]["threshold"] == 10
     assert result["summary"]["short_days"] == 365
     assert result["summary"]["min_rate"] == 0.0
+
+
+def test_first_covering_period_wins():
+    units = {
+        1: [
+            {
+                "effective_from": "2027-01-01",
+                "effective_to": "2027-07-01",
+                "capacity_mw": 500,
+                "outage_exempt": False,
+            },
+            {
+                "effective_from": "2027-01-01",
+                "effective_to": None,
+                "capacity_mw": 200,
+                "outage_exempt": False,
+            },
+        ]
+    }
+    result = compute(YEAR, scenario(), [], units)
+    assert day_of(result, "2027-03-01")["day"]["units_mw"] == 500
+    assert day_of(result, "2027-08-01")["day"]["units_mw"] == 200
+
+
+def test_first_covering_exempt_or_blank_capacity_skips_unit():
+    units = {
+        1: [
+            {
+                "effective_from": "2027-01-01",
+                "effective_to": "2027-04-01",
+                "capacity_mw": 500,
+                "outage_exempt": True,
+            },
+            {
+                "effective_from": "2027-01-01",
+                "effective_to": None,
+                "capacity_mw": 500,
+                "outage_exempt": False,
+            },
+        ],
+        2: [
+            {
+                "effective_from": "2027-01-01",
+                "effective_to": "2027-04-01",
+                "capacity_mw": None,
+                "outage_exempt": False,
+            },
+            {
+                "effective_from": "2027-01-01",
+                "effective_to": None,
+                "capacity_mw": 300,
+                "outage_exempt": False,
+            },
+        ],
+        3: GAS,
+    }
+    result = compute(YEAR, scenario(), [], units)
+    march = day_of(result, "2027-03-01")
+    assert march["day"]["units_mw"] == 500
+    april = day_of(result, "2027-04-01")
+    assert april["day"]["units_mw"] == 1300
+
+
+def test_outage_list_follows_unit_period_order():
+    units = {2: GAS, 1: GAS}
+    result = compute(
+        YEAR,
+        scenario(),
+        [blk(1, "2027-03-01", "2027-03-02"), blk(2, "2027-03-01", "2027-03-02")],
+        units,
+        unit_names={1: "甲", 2: "乙"},
+    )
+    names = [row["unit_name"] for row in day_of(result, "2027-03-01")["outages"]]
+    assert names == ["乙", "甲"]

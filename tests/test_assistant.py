@@ -32,7 +32,7 @@ class FakeChat:
         self.seen_tools: list[list[str]] = []
         self.seen_messages: list[list[dict]] = []
 
-    async def stream(self, messages, tools=None):
+    async def stream(self, messages, tools=None, think=None):
         self.seen_tools.append([t["function"]["name"] for t in tools or []])
         self.seen_messages.append(messages)
         text, calls = self.rounds.pop(0) if self.rounds else ("好的。", [])
@@ -91,7 +91,7 @@ def _drop_outage_year(year: int) -> None:
 def _assistant_master():
     """沿用已匯入的台中主檔；若還沒有 2027 年度就暫建，測完只刪這次建立的年度。"""
     global _created_2027
-    plant = db_manager.query("SELECT plant_id FROM plant WHERE plant_code = 'TAICHUNG'")
+    plant = db_manager.query("SELECT management_id FROM management WHERE management_code = 'TAICHUNG'")
     unit = db_manager.query("SELECT unit_id FROM unit WHERE unit_name = '台中#10'")
     assert plant and unit, "助理測試需要已匯入的台中發電廠與台中#10"
     if not db_manager.query("SELECT 1 FROM outage_repo WHERE plan_year = 2027"):
@@ -172,7 +172,7 @@ def test_tools_offered_follow_role(fake):
         t["name"] for t in admin["tools"]
     }
     power = client.get("/api/v1/assistant/status", headers=_token("power01")).json()["data"]
-    assert {"propose_plant", "propose_unit", "propose_fuel", "propose_outage_block"} <= {t["name"] for t in power["tools"]}
+    assert {"propose_management", "propose_unit", "propose_fuel", "propose_outage_block"} <= {t["name"] for t in power["tools"]}
 
 
 def test_stream_runs_tool_saves_and_audits(fake):
@@ -324,7 +324,7 @@ def test_scrub_and_truncation():
 
 _WATCHED = (
     "outage_workspace", "outage_commit", "outage_ref", "outage_reflog", "outage_repo",
-    "unit", "physical_unit_period", "plant", "fuel", '"user"', "role", "role_permission", "api_key",
+    "unit", "physical_unit_period", "management", "fuel", '"user"', "role", "role_permission", "api_key",
 )
 
 
@@ -400,7 +400,7 @@ def test_inline_call_and_clean():
 
 def test_propose_tools_are_read_only_and_validated():
     before = _counts()
-    plant_n = db_manager.query("SELECT count(*) AS n FROM plant")[0]["n"]
+    plant_n = db_manager.query("SELECT count(*) AS n FROM management")[0]["n"]
 
     async def go():
         power = ToolContext(await auth_repo.aget_me("power01"), await home.atoday())
@@ -409,7 +409,7 @@ def test_propose_tools_are_read_only_and_validated():
         try:
             denied = await run_tool("propose_unit", {"action": "create"}, data)
             missing = await run_tool("propose_unit", {"action": "create", "plant": "台中發電廠"}, power)
-            plant_draft = await run_tool("propose_plant", {"action": "create"}, power)
+            plant_draft = await run_tool("propose_management", {"action": "create"}, power)
             created = await run_tool(
                 "propose_unit",
                 {
@@ -464,7 +464,7 @@ def test_propose_tools_are_read_only_and_validated():
     assert block.ok and block.proposal["kind"] == "outage.block"
     assert block.proposal["form"]["branch"] == branch
     assert _counts() == before
-    assert db_manager.query("SELECT count(*) AS n FROM plant")[0]["n"] == plant_n
+    assert db_manager.query("SELECT count(*) AS n FROM management")[0]["n"] == plant_n
     assert not db_manager.query("SELECT 1 FROM unit WHERE unit_code = 'TC-ASSIST'")
 
 

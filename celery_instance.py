@@ -26,7 +26,7 @@ celery_app.conf.update(
     beat_schedule={
         "demo-heartbeat": {
             "task": "tasks.task.demo_heartbeat_task",
-            "schedule": crontab(minute="*"),
+            "schedule": crontab(minute="*/15"),
         }
     },
 )

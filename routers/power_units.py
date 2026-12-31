@@ -7,7 +7,7 @@ from api_response import ApiError, ok
 from config import get_settings
 from dependencies.auth import require_permission
 from repository import audit as audit_repo
-from repository import gdis_query
+from repository import gdis_sync
 from repository import power_pages
 from repository import power_units as repo
 from repository import regions as regions_repo
@@ -20,8 +20,9 @@ from schemas.power_schemas import (
     FuelBody,
     GdisLinkCreate,
     GdisLinkUpdate,
+    GdisSyncConfirmBody,
     PhysicalUnitBody,
-    PlantBody,
+    ManagementBody,
     TechTypeBody,
     UnitBody,
     UnitWithPhysicalBody,
@@ -37,22 +38,25 @@ _ERRORS = {
     "FUEL_EXISTS": (400, "燃料代碼已存在"),
     "FUEL_NOT_FOUND": (404, "燃料不存在"),
     "FUEL_IN_USE": (400, "仍有機組使用此燃料，無法刪除"),
-    "PLANT_EXISTS": (400, "電廠代碼已存在"),
-    "PLANT_NOT_FOUND": (404, "電廠不存在"),
-    "PLANT_IN_USE": (400, "電廠底下仍有機組，無法刪除"),
+    "PLANT_EXISTS": (400, "管理單位代碼已存在"),
+    "PLANT_NOT_FOUND": (404, "管理單位不存在"),
+    "PLANT_IN_USE": (400, "管理單位底下仍有機組，無法刪除"),
+    "PLANT_PURCHASE_LOCKED": (400, "購電整合由系統保留，無法刪除或改種類"),
+    "PLANT_KIND_INVALID": (400, "管理單位種類只能是電廠或總管理處"),
     "UNIT_EXISTS": (400, "機組代碼已存在"),
     "UNIT_NOT_FOUND": (404, "機組不存在"),
     "UNIT_IN_USE": (400, "此機組已出現在大修排程版本中，無法刪除，請改為結束生效期間"),
-    "UNIT_OUT_OF_PLANT": (400, "機組生效期間必須落在電廠生效期間內"),
+    "UNIT_OUT_OF_PLANT": (400, "機組生效期間不正確"),
     "SECONDARY_SAME_AS_PRIMARY": (400, "次燃料不可與主燃料相同"),
     "PERIOD_FUEL_REQUIRED": (400, "每段生效期間都要填主燃料"),
+    "UNIT_FUEL_REQUIRED": (400, "請先在虛擬機組填寫主燃料"),
     "METER_EXISTS": (400, "電號已被其他機組使用"),
     "METER_INVALID": (400, "電號格式不符"),
-    "PERIOD_FROM_REQUIRED": (400, "每段生效期間都要填起日"),
+    "PERIOD_FROM_REQUIRED": (400, "生效期間必須填起日"),
     "PERIOD_RANGE_INVALID": (400, "生效迄日必須晚於起日（迄日不含當日）"),
     "PERIOD_OVERLAP": (400, "生效期間彼此不可重疊"),
     "INVALID_DATE": (400, "日期格式錯誤"),
-    "PLANT_CODE_INVALID": (400, "電廠代碼格式錯誤"),
+    "PLANT_CODE_INVALID": (400, "管理單位代碼格式錯誤"),
     "PLANT_COUNTY_REQUIRED": (400, "請先選擇廠址縣市"),
     "PLANT_COUNTY_INVALID": (400, "廠址縣市或引接縣市不正確"),
     "PLANT_GRID_COUNTY_REASON_REQUIRED": (400, "引接縣市與廠址縣市不同時必須填寫原因"),
@@ -67,23 +71,33 @@ _ERRORS = {
     "REGION_IN_USE": (400, "此區域仍有縣市，無法刪除"),
     "COUNTY_EXISTS": (400, "此縣市已存在"),
     "COUNTY_NOT_FOUND": (404, "縣市不存在"),
-    "COUNTY_IN_USE": (400, "仍有電廠或機組使用此縣市，無法刪除"),
+    "COUNTY_IN_USE": (400, "仍有管理單位或機組使用此縣市，無法刪除"),
     "UNIT_CODE_INVALID": (400, "機組代碼格式錯誤"),
     "GDIS_UNIT_ID_INVALID": (400, "GDIS UnitID 格式錯誤"),
     "GDIS_UNIT_ID_EXISTS": (400, "GDIS UnitID 已存在"),
     "GDIS_LINK_NOT_FOUND": (404, "找不到這筆 GDIS 對照"),
-    "UNIT_NUMBER_INVALID": (400, "UNIT_NUMBER 格式錯誤"),
-    "UNIT_NUMBER_EXISTS": (400, "UNIT_NUMBER 已被其他對照使用"),
-    "LINK_ROLE_INVALID": (400, "對照角色只能是本體、複循環組件、用電或小額綠電"),
+    "UNIT_NUMBER_INVALID": (400, "UnitNumber 格式錯誤"),
+    "UNIT_NUMBER_EXISTS": (400, "UnitNumber 已被其他對照使用"),
+    "LINK_ROLE_INVALID": (400, "對照角色只能是發電、複循環組件、用電、轉直供或暫定"),
+    "GDIS_UNIT_NOT_FOUND": (404, "GDIS 找不到這筆機組"),
     "TECH_TYPE_EXISTS": (400, "技術類別代碼已存在"),
     "TECH_TYPE_NOT_FOUND": (404, "技術類別不存在"),
     "TECH_TYPE_IN_USE": (400, "仍有機組使用此技術類別，無法刪除"),
+    "WIND_SITE_REQUIRED": (400, "風力機組請選擇陸域或離岸"),
+    "WIND_SITE_INVALID": (400, "只有風力機組需要標示陸域或離岸"),
     "PHYSICAL_EXISTS": (400, "實體機組代碼已存在"),
     "PHYSICAL_NOT_FOUND": (404, "實體機組不存在"),
     "PERIOD_CAPACITY_REQUIRED": (400, "實體機組每段生效期間都要填容量"),
     "GDIS_CONFIG_INVALID": (400, "GDIS 資料表或欄名設定無效"),
     "GDIS_DRIVER_MISSING": (500, "尚未安裝 GDIS SQL Server 驅動"),
     "GDIS_SNAPSHOT_EXPIRED": (410, "未註冊清單已過期，請再按「重查」"),
+    "GDIS_NOT_CONFIGURED": (400, "尚未設定 GDIS 連線"),
+    "GDIS_UNREACHABLE": (503, "連不上 GDIS"),
+    "GDIS_SYNC_RUNNING": (409, "GDIS 同步正在執行，請稍後再試"),
+    "GDIS_SYNC_FAILED": (500, "GDIS 同步失敗"),
+    "GDIS_SYNC_EMPTY": (400, "請先選擇要確認的項目"),
+    "GDIS_SYNC_LIST_ONLY": (400, "這筆只能列出，請到機組畫面處理"),
+    "GDIS_SYNC_MOVED": (410, "未註冊清單與舊草案已改到「GDIS同步」"),
 }
 
 
@@ -127,7 +141,6 @@ async def update_fuel(
     fuel_id: IdPath, body: FuelBody, request: Request, user: dict = Depends(require_permission(_PERM))
 ):
     data = body.model_dump()
-    data.pop("fuel_code")
     data["light_color"] = data["light_color"].upper()
     data["dark_color"] = data["dark_color"].upper()
     try:
@@ -276,7 +289,7 @@ async def delete_county(county_id: IdPath, request: Request, user: dict = Depend
     return ok(None, "縣市已刪除")
 
 
-def _plant_data(body: PlantBody) -> dict:
+def _management_data(body: ManagementBody) -> dict:
     data = body.model_dump()
     for key in ("county", "grid_county", "grid_county_reason", "grid_connection"):
         if key not in body.model_fields_set:
@@ -284,11 +297,11 @@ def _plant_data(body: PlantBody) -> dict:
     return data
 
 
-async def _audit_plant(user: dict, action: str, row: dict, request: Request) -> None:
+async def _audit_management(user: dict, action: str, row: dict, request: Request) -> None:
     await audit_repo.awrite_audit(
         user["account"],
         action,
-        target=row["plant_code"],
+        target=row["management_code"],
         detail={k: row.get(k) for k in ("county", "grid_county", "grid_county_reason", "grid_connection")},
         ip=_ip(request),
     )
@@ -301,19 +314,23 @@ StatusFilter = Literal["test", "commercial", "not_online", "retired"] | None
 GridFilter = Literal["main", "isolated"] | None
 
 
-@router.get("/power/pages/plants")
-async def list_plants_page(
+@router.get("/power/pages/management")
+async def list_management_page(
     page: PageNumber = 1,
     page_size: PageSize = 20,
     q: SearchText = "",
     status: StatusFilter = None,
     grid_connection: GridFilter = None,
     day: date | None = None,
+    ownership: Literal["own", "ipp"] | None = None,
+    management_kind: Literal["plant", "office", "purchase"] | None = None,
+    county: Annotated[str | None, Query(max_length=16)] = None,
     user: dict = Depends(require_permission(_PERM)),
 ):
-    return ok(await power_pages.alist_plants_page(
+    return ok(await power_pages.alist_management_page(
         page=page, page_size=page_size, q=q, status=status,
-        grid_connection=grid_connection, day=day,
+        grid_connection=grid_connection, day=day, ownership=ownership,
+        management_kind=management_kind, county=county,
     ))
 
 
@@ -324,26 +341,39 @@ async def list_units_page(
     q: SearchText = "",
     status: StatusFilter = None,
     grid_connection: GridFilter = None,
-    plant_id: Annotated[int | None, Query(ge=1)] = None,
+    management_id: Annotated[int | None, Query(ge=1)] = None,
     pending_only: bool = False,
     day: date | None = None,
+    management_kind: Literal["plant", "office", "purchase"] | None = None,
+    ownership: Literal["own", "ipp"] | None = None,
+    tech_type_id: Annotated[int | None, Query(ge=1)] = None,
+    primary_fuel_id: Annotated[int | None, Query(ge=1)] = None,
+    county: Annotated[str | None, Query(max_length=16)] = None,
+    wind_site: Literal["onshore", "offshore"] | None = None,
     user: dict = Depends(require_permission(_PERM)),
 ):
     return ok(await power_pages.alist_units_page(
         page=page, page_size=page_size, q=q, status=status,
-        grid_connection=grid_connection, plant_id=plant_id,
-        pending_only=pending_only, day=day,
+        grid_connection=grid_connection, management_id=management_id,
+        pending_only=pending_only, day=day, management_kind=management_kind,
+        ownership=ownership, tech_type_id=tech_type_id, primary_fuel_id=primary_fuel_id,
+        county=county, wind_site=wind_site,
     ))
 
 
-@router.get("/power/options/plants")
-async def list_plant_options(user: dict = Depends(require_permission(_PERM))):
-    return ok(await repo.alist_plants(include_counts=False))
+@router.get("/power/options/management")
+async def list_management_options(user: dict = Depends(require_permission(_PERM))):
+    return ok(await repo.alist_management(include_counts=False))
 
 
 @router.get("/power/options/units")
-async def list_unit_options(user: dict = Depends(require_permission(_PERM))):
-    return ok(await power_pages.alist_unit_options())
+async def list_unit_options(
+    q: SearchText = "",
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    unit_id: Annotated[int | None, Query(ge=1)] = None,
+    user: dict = Depends(require_permission(_PERM)),
+):
+    return ok(await power_pages.alist_unit_options(q=q, limit=limit, unit_id=unit_id))
 
 
 @router.get("/power/units/{unit_id}")
@@ -355,69 +385,67 @@ async def get_unit(unit_id: IdPath, user: dict = Depends(require_permission(_PER
 
 
 @router.post("/power/pages/unregistered/refresh")
-async def refresh_unregistered_page(
-    request: Request,
-    page_size: PageSize = 20,
-    user: dict = Depends(require_permission(_PERM)),
-):
-    try:
-        data = await gdis_query.arefresh_unregistered_page(user["account"], page_size)
-    except ValueError as exc:
-        _raise(exc)
-    await _audit(user, "gdis_unregistered_refresh", data.get("reason") or "ok", request)
-    return ok(data, "已重查未註冊清單" if data.get("connected") else "尚未取得 GDIS 清單")
+async def refresh_unregistered_page(user: dict = Depends(require_permission(_PERM))):
+    del user
+    _raise(ValueError("GDIS_SYNC_MOVED"))
 
 
 @router.get("/power/pages/unregistered")
-async def list_unregistered_page(
-    snapshot: Annotated[str, Query(min_length=1, max_length=100)],
+async def list_unregistered_page(user: dict = Depends(require_permission(_PERM))):
+    del user
+    _raise(ValueError("GDIS_SYNC_MOVED"))
+
+
+@router.get("/power/management")
+async def list_management_units(
     page: PageNumber = 1,
     page_size: PageSize = 20,
     q: SearchText = "",
+    status: StatusFilter = None,
+    grid_connection: GridFilter = None,
+    day: date | None = None,
+    ownership: Literal["own", "ipp"] | None = None,
+    management_kind: Literal["plant", "office", "purchase"] | None = None,
+    county: Annotated[str | None, Query(max_length=16)] = None,
     user: dict = Depends(require_permission(_PERM)),
 ):
+    return ok(await power_pages.alist_management_page(
+        page=page, page_size=page_size, q=q, status=status,
+        grid_connection=grid_connection, day=day, ownership=ownership,
+        management_kind=management_kind, county=county,
+    ))
+
+
+@router.post("/power/management")
+async def create_management(body: ManagementBody, request: Request, user: dict = Depends(require_permission(_PERM))):
     try:
-        data = await gdis_query.aunregistered_page(user["account"], snapshot, page, page_size, q)
+        row = await repo.acreate_management(_management_data(body))
     except ValueError as exc:
         _raise(exc)
-    return ok(data)
+    await _audit_management(user, "plant_create", row, request)
+    return ok(row, "管理單位已建立")
 
 
-@router.get("/power/plants")
-async def list_plants(user: dict = Depends(require_permission(_PERM))):
-    return ok(await repo.alist_plants())
-
-
-@router.post("/power/plants")
-async def create_plant(body: PlantBody, request: Request, user: dict = Depends(require_permission(_PERM))):
-    try:
-        row = await repo.acreate_plant(_plant_data(body))
-    except ValueError as exc:
-        _raise(exc)
-    await _audit_plant(user, "plant_create", row, request)
-    return ok(row, "電廠已建立")
-
-
-@router.patch("/power/plants/{plant_id}")
-async def update_plant(
-    plant_id: IdPath, body: PlantBody, request: Request, user: dict = Depends(require_permission(_PERM))
+@router.patch("/power/management/{management_id}")
+async def update_management(
+    management_id: IdPath, body: ManagementBody, request: Request, user: dict = Depends(require_permission(_PERM))
 ):
     try:
-        row = await repo.aupdate_plant(plant_id, _plant_data(body))
+        row = await repo.aupdate_management(management_id, _management_data(body))
     except ValueError as exc:
         _raise(exc)
-    await _audit_plant(user, "plant_update", row, request)
-    return ok(row, "電廠已更新")
+    await _audit_management(user, "plant_update", row, request)
+    return ok(row, "管理單位已更新")
 
 
-@router.delete("/power/plants/{plant_id}")
-async def delete_plant(plant_id: IdPath, request: Request, user: dict = Depends(require_permission(_PERM))):
+@router.delete("/power/management/{management_id}")
+async def delete_management(management_id: IdPath, request: Request, user: dict = Depends(require_permission(_PERM))):
     try:
-        row = await repo.adelete_plant(plant_id)
+        row = await repo.adelete_management(management_id)
     except ValueError as exc:
         _raise(exc)
-    await _audit(user, "plant_delete", row["plant_code"], request)
-    return ok(None, "電廠已刪除")
+    await _audit(user, "plant_delete", row["management_code"], request)
+    return ok(None, "管理單位已刪除")
 
 
 @router.get("/power/tech-types")
@@ -440,7 +468,6 @@ async def update_tech_type(
     tech_type_id: IdPath, body: TechTypeBody, request: Request, user: dict = Depends(require_permission(_PERM))
 ):
     data = body.model_dump()
-    data.pop("type_code")
     try:
         row = await repo.aupdate_tech_type(tech_type_id, data)
     except ValueError as exc:
@@ -461,30 +488,103 @@ async def delete_tech_type(
     return ok(None, "技術類別已刪除")
 
 
+@router.post("/power/gdis/ipp-draft")
+async def generate_ipp_draft(user: dict = Depends(require_permission(_PERM))):
+    del user
+    _raise(ValueError("GDIS_SYNC_MOVED"))
+
+
+@router.post("/power/gdis/ipp-sync")
+async def sync_ipp_diff(user: dict = Depends(require_permission(_PERM))):
+    del user
+    _raise(ValueError("GDIS_SYNC_MOVED"))
+
+
+@router.get("/power/gdis/purchase-sync")
+async def purchase_sync_summary(user: dict = Depends(require_permission(_PERM))):
+    data = await gdis_sync.alatest_sync_summary()
+    return ok(data)
+
+
+@router.post("/power/gdis/purchase-sync")
+async def run_purchase_sync(request: Request, user: dict = Depends(require_permission(_PERM))):
+    try:
+        data = await gdis_sync.ascan_gdis_sync()
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "gdis_purchase_sync", str(data.get("total") or 0), request)
+    return ok(data, "已產生 GDIS 同步清單")
+
+
+@router.get("/power/pages/gdis-sync")
+async def purchase_sync_page(
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
+    q: SearchText = "",
+    kind: str = "",
+    user: dict = Depends(require_permission(_PERM)),
+):
+    data = await gdis_sync.alist_sync_items(page, page_size, q, kind)
+    return ok(data)
+
+
+@router.post("/power/gdis/purchase-sync/confirm")
+async def confirm_purchase_sync(
+    body: GdisSyncConfirmBody, request: Request, user: dict = Depends(require_permission(_PERM))
+):
+    try:
+        data = await gdis_sync.aconfirm_sync_items(body.item_ids)
+    except ValueError as exc:
+        _raise(exc)
+    await _audit(user, "gdis_purchase_sync_confirm", str(data.get("confirmed") or 0), request)
+    return ok(data, "已確認 GDIS 同步項目")
+
+
 @router.get("/power/gdis/unregistered")
 async def gdis_unregistered_status(user: dict = Depends(require_permission(_PERM))):
-    status = gdis_query.gdis_status()
-    return ok({**status, "connected": False, "reason": None if status["configured"] else "GDIS_NOT_CONFIGURED", "items": []})
+    del user
+    _raise(ValueError("GDIS_SYNC_MOVED"))
 
 
 @router.post("/power/gdis/unregistered/refresh")
-async def gdis_unregistered_refresh(request: Request, user: dict = Depends(require_permission(_PERM))):
-    try:
-        data = await gdis_query.alist_unregistered()
-    except ValueError as exc:
-        _raise(exc)
-    await _audit(user, "gdis_unregistered_refresh", data.get("reason") or "ok", request)
-    return ok(data, "已重查未註冊清單" if data.get("connected") else "尚未取得 GDIS 清單")
+async def gdis_unregistered_refresh(user: dict = Depends(require_permission(_PERM))):
+    del user
+    _raise(ValueError("GDIS_SYNC_MOVED"))
 
 
 @router.get("/power/units")
-async def list_units(user: dict = Depends(require_permission(_PERM))):
-    return ok(await repo.alist_units())
+async def list_units(
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
+    q: SearchText = "",
+    status: StatusFilter = None,
+    grid_connection: GridFilter = None,
+    management_id: Annotated[int | None, Query(ge=1)] = None,
+    pending_only: bool = False,
+    day: date | None = None,
+    management_kind: Literal["plant", "office", "purchase"] | None = None,
+    ownership: Literal["own", "ipp"] | None = None,
+    tech_type_id: Annotated[int | None, Query(ge=1)] = None,
+    primary_fuel_id: Annotated[int | None, Query(ge=1)] = None,
+    county: Annotated[str | None, Query(max_length=16)] = None,
+    wind_site: Literal["onshore", "offshore"] | None = None,
+    user: dict = Depends(require_permission(_PERM)),
+):
+    return ok(await power_pages.alist_units_page(
+        page=page, page_size=page_size, q=q, status=status,
+        grid_connection=grid_connection, management_id=management_id,
+        pending_only=pending_only, day=day, management_kind=management_kind,
+        ownership=ownership, tech_type_id=tech_type_id, primary_fuel_id=primary_fuel_id,
+        county=county, wind_site=wind_site,
+    ))
 
 
 def _unit_data(body: UnitBody) -> dict:
     data = body.model_dump()
-    for key in ("county", "grid_county", "grid_county_reason", "grid_connection"):
+    for key in (
+        "county", "grid_county", "grid_county_reason", "grid_connection", "wind_site",
+        "primary_fuel_id", "secondary_fuel_id",
+    ):
         if key not in body.model_fields_set:
             data.pop(key, None)
     return data

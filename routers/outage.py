@@ -93,7 +93,7 @@ async def create_repo(body: CreateRepoBody, request: Request, user: dict = Depen
 
 @router.get("/repos/{year}/units")
 async def year_units(year: Year, user: dict = Depends(require_permission(VIEW))):
-    return ok(await vcs.aunits_for_year(year))
+    return ok(await vcs.ascreen_units(year, user))
 
 
 @router.get("/repos/{year}/workspace")
@@ -256,9 +256,14 @@ async def reset(year: Year, body: ResetBody, request: Request, user: dict = Depe
 
 
 @router.get("/repos/{year}/log")
-async def log(year: Year, user: dict = Depends(require_permission(VIEW))):
+async def log(
+    year: Year,
+    page: Annotated[int, Query(ge=1, le=1000000)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 50,
+    user: dict = Depends(require_permission(VIEW)),
+):
     try:
-        return ok(await vcs.alog(year))
+        return ok(await vcs.alog(year, page=page, page_size=page_size))
     except ValueError as exc:
         _raise(exc)
 

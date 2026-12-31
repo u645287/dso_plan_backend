@@ -11,7 +11,7 @@ DateStr = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 
 
 class FuelBody(StrictModel):
-    fuel_code: str = Field(pattern=r"^[a-z][a-z0-9_]{1,31}$")
+    fuel_code: str = Field(pattern=r"^[a-z][a-z0-9_()]{0,31}$")
     fuel_name: str = Field(min_length=1, max_length=64)
     category: str = Field(min_length=1, max_length=32)
     stack_order: int = 0
@@ -23,17 +23,12 @@ class FuelBody(StrictModel):
     hatched: bool = False
 
 
-class PlantPeriod(StrictModel):
-    effective_from: DateStr
-    effective_to: Optional[DateStr] = None
-
-
-class PlantBody(StrictModel):
-    plant_code: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
-    plant_name: str = Field(min_length=1, max_length=64)
-    ownership: Literal["own", "ipp"] = "own"
+class ManagementBody(StrictModel):
+    management_code: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    management_name: str = Field(min_length=1, max_length=64)
+    ownership: Optional[Literal["own", "ipp"]] = "own"
+    management_kind: Literal["plant", "office", "purchase"] = "plant"
     sort_order: int = 0
-    periods: list[PlantPeriod] = []
     county: Optional[str] = Field(None, max_length=16)
     grid_county: Optional[str] = Field(None, max_length=16)
     grid_county_reason: Optional[str] = Field(None, max_length=500)
@@ -67,16 +62,16 @@ class UnitPeriod(StrictModel):
     effective_from: DateStr
     effective_to: Optional[DateStr] = None
     status: Literal["test", "commercial"]
-    capacity_mw: Optional[float] = Field(None, gt=0, le=100000)
+    capacity_mw: Optional[float] = Field(None, ge=0, le=100000)
     primary_fuel_id: Id
     secondary_fuel_id: Optional[Id] = None
 
 
 class PhysicalPeriod(StrictModel):
-    effective_from: DateStr
+    effective_from: Optional[DateStr] = None
     effective_to: Optional[DateStr] = None
     status: Literal["test", "commercial"]
-    capacity_mw: float = Field(gt=0, le=100000)
+    capacity_mw: float = Field(ge=0, le=100000)
 
     @field_validator("capacity_mw", mode="before")
     @classmethod
@@ -94,7 +89,7 @@ class PhysicalPeriod(StrictModel):
             if exponent < -6:
                 raise ValueError("容量最多只能填到小數點後六位")
         return value
-    primary_fuel_id: Id
+    primary_fuel_id: Optional[Id] = None
     secondary_fuel_id: Optional[Id] = None
 
 
@@ -102,7 +97,7 @@ UNIT_CODE_PATTERN = r"^[A-Za-z0-9_#&-]{1,32}$"
 
 
 class UnitBody(StrictModel):
-    plant_id: Id
+    management_id: Id
     unit_code: str = Field(pattern=UNIT_CODE_PATTERN)
     unit_name: str = Field(min_length=1, max_length=64)
     # 相容舊請求；權屬僅由電廠維護。
@@ -116,6 +111,9 @@ class UnitBody(StrictModel):
     grid_county: Optional[str] = Field(None, max_length=16)
     grid_county_reason: Optional[str] = Field(None, max_length=500)
     grid_connection: Literal["main", "isolated"] = "main"
+    wind_site: Optional[Literal["onshore", "offshore"]] = None
+    primary_fuel_id: Optional[Id] = None
+    secondary_fuel_id: Optional[Id] = None
 
 
 class PhysicalUnitBody(StrictModel):
@@ -137,23 +135,27 @@ class UnitWithPhysicalBody(StrictModel):
 
 
 class TechTypeBody(StrictModel):
-    type_code: str = Field(pattern=r"^[a-z][a-z0-9_]{1,31}$")
+    type_code: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,31}$")
     type_name: str = Field(min_length=1, max_length=64)
     sort_order: int = 0
 
 
 class GdisLinkCreate(StrictModel):
     gdis_unit_id: Id
-    unit_number: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
-    link_role: Literal["B", "C", "L", "K"]
-    unit_name: Optional[str] = Field(None, max_length=128)
+    gdis_unit_number: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    link_role: Optional[Literal["B", "C", "L", "K", "T"]] = None
+    gdis_unit_name: Optional[str] = Field(None, max_length=128)
+
+
+class GdisSyncConfirmBody(StrictModel):
+    item_ids: list[Id]
 
 
 class GdisLinkUpdate(StrictModel):
     unit_id: Id
-    unit_number: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
-    link_role: Literal["B", "C", "L", "K"]
-    unit_name: Optional[str] = Field(None, max_length=128)
+    gdis_unit_number: str = Field(pattern=r"^[A-Za-z0-9_-]{1,32}$")
+    link_role: Optional[Literal["B", "C", "L", "K", "T"]] = None
+    gdis_unit_name: Optional[str] = Field(None, max_length=128)
 
 
 class Block(StrictModel):

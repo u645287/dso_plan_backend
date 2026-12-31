@@ -4,12 +4,21 @@ from __future__ import annotations
 from datetime import date
 
 from database.manager import db_manager
-from repository.periods import as_date, derive_status
+from repository.power_pages import _UNIT_STATUS_CTE
+
+_today: date | None = None
+_today_local: date | None = None
 
 
 async def atoday() -> date:
+    global _today, _today_local
+    local = date.today()
+    if _today is not None and _today_local == local:
+        return _today
     rows = await db_manager.aquery("SELECT current_date AS today")
-    return rows[0]["today"]
+    _today = rows[0]["today"]
+    _today_local = local
+    return _today
 
 
 async def aoutage_years(limit: int = 3) -> list[dict]:
@@ -64,37 +73,38 @@ async def aoutage_years(limit: int = 3) -> list[dict]:
 
 
 async def aunit_counts(today: date) -> dict:
-    plants = await db_manager.aquery("SELECT count(*) AS n FROM plant")
-    units = await db_manager.aquery("SELECT unit_id FROM unit")
-    physical = await db_manager.aquery(
-        """
-        SELECT pu.unit_id, pu.physical_unit_id, pup.effective_from, pup.effective_to,
-               pup.status, pup.capacity_mw
-        FROM physical_unit pu
-        JOIN physical_unit_period pup ON pup.physical_unit_id = pu.physical_unit_id
-        """
+    plants = await db_manager.aquery("SELECT count(*) AS n FROM management WHERE management_kind = 'plant'")
+    units = await db_manager.aquery("SELECT count(*) AS n FROM unit")
+    rows = await db_manager.aquery(
+        f"""
+        WITH {_UNIT_STATUS_CTE},
+        cap AS (
+            SELECT pu.unit_id, SUM(pup.capacity_mw) AS capacity_mw
+            FROM physical_unit pu
+            JOIN physical_unit_period pup ON pup.physical_unit_id = pu.physical_unit_id
+            WHERE (pup.effective_from IS NULL OR pup.effective_from <= :day)
+              AND (pup.effective_to IS NULL OR :day < pup.effective_to)
+            GROUP BY pu.unit_id
+        )
+        SELECT COALESCE(us.status, 'not_online') AS status,
+               count(*) AS n,
+               COALESCE(SUM(CASE WHEN COALESCE(us.status, 'not_online') = 'commercial' THEN cap.capacity_mw ELSE 0 END), 0) AS commercial_mw
+        FROM unit u
+        LEFT JOIN unit_status us ON us.unit_id = u.unit_id
+        LEFT JOIN cap ON cap.unit_id = u.unit_id
+        GROUP BY 1
+        """,
+        {"day": today},
     )
-    by_unit: dict = {u["unit_id"]: {} for u in units}
-    for p in physical:
-        by_unit.setdefault(p["unit_id"], {}).setdefault(p["physical_unit_id"], []).append(p)
-
     counts = {"commercial": 0, "test": 0, "not_online": 0, "retired": 0}
     commercial_mw = 0.0
-    rank = ("commercial", "test", "not_online", "retired")
-    for kids in by_unit.values():
-        statuses = [derive_status(rows, today) for rows in kids.values()] or ["not_online"]
-        status = next((s for s in rank if s in statuses), "not_online")
-        counts[status] = counts.get(status, 0) + 1
-        if status != "commercial":
-            continue
-        for rows in kids.values():
-            for p in rows:
-                end = as_date(p.get("effective_to"))
-                if as_date(p["effective_from"]) <= today and (end is None or today < end):
-                    commercial_mw += float(p["capacity_mw"])
+    for row in rows:
+        status = row["status"] if row["status"] in counts else "not_online"
+        counts[status] = int(row["n"])
+        commercial_mw += float(row["commercial_mw"] or 0)
     return {
-        "plant_count": int(plants[0]["n"]),
-        "unit_count": len(by_unit),
+        "management_count": int(plants[0]["n"]),
+        "unit_count": int(units[0]["n"]),
         "status_counts": counts,
         "commercial_mw": round(commercial_mw, 6),
     }

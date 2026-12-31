@@ -10,7 +10,7 @@ client = TestClient(app)
 
 def _cleanup() -> None:
     db_manager.execute("DELETE FROM unit WHERE unit_code LIKE 'TST_VP%'")
-    db_manager.execute("DELETE FROM plant WHERE plant_code LIKE 'TST_VP%'")
+    db_manager.execute("DELETE FROM management WHERE management_code LIKE 'TST_VP%'")
 
 
 @pytest.fixture
@@ -20,9 +20,9 @@ def env():
     fuels = {f["fuel_code"]: f for f in client.get("/api/v1/power/fuels", headers=admin).json()["data"]}
     types = {t["type_code"]: t for t in client.get("/api/v1/power/tech-types", headers=admin).json()["data"]}
     plant = client.post(
-        "/api/v1/power/plants",
+        "/api/v1/power/management",
         headers=admin,
-        json={"plant_code": "TST_VP", "plant_name": "虛擬實體測試廠", "periods": [{"effective_from": "2020-01-01"}]},
+        json={"management_code": "TST_VP", "management_name": "虛擬實體測試廠"},
     ).json()["data"]
     yield {"admin": admin, "fuels": fuels, "types": types, "plant": plant}
     _cleanup()
@@ -52,10 +52,11 @@ def test_virtual_capacity_sums_physical_units(env):
         "/api/v1/power/units",
         headers=admin,
         json={
-            "plant_id": plant["plant_id"],
+            "management_id": plant["management_id"],
             "unit_code": "TST_VP1",
             "unit_name": "TST_VP1",
             "tech_type_id": _type_id(types, "ccgt", "CC"),
+            "primary_fuel_id": fuels["gas"]["fuel_id"],
             "elec_ids": ["VP1001"],
         },
     )
@@ -86,7 +87,7 @@ def test_virtual_capacity_sums_physical_units(env):
     )
     assert gt.status_code == 200, gt.text
     assert st.status_code == 200, st.text
-    listed = next(u for u in client.get("/api/v1/power/units", headers=admin).json()["data"] if u["unit_id"] == unit["unit_id"])
+    listed = client.get(f"/api/v1/power/units/{unit['unit_id']}", headers=admin).json()["data"]
     assert listed["capacity_mw"] == 120
     assert {p["physical_code"] for p in listed["physical_units"]} == {"TST_VP1GT", "TST_VP1ST"}
 
@@ -94,7 +95,12 @@ def test_virtual_capacity_sums_physical_units(env):
 def test_save_virtual_and_physical_units_together(env):
     admin, plant, fuels = env["admin"], env["plant"], env["fuels"]
     gas = fuels["gas"]["fuel_id"]
-    base = {"plant_id": plant["plant_id"], "unit_code": "TST_VP2", "unit_name": "TST_VP2"}
+    base = {
+        "management_id": plant["management_id"],
+        "unit_code": "TST_VP2",
+        "unit_name": "TST_VP2",
+        "primary_fuel_id": gas,
+    }
 
     def physical(code, capacity=50, start="2020-01-01"):
         return {
@@ -103,20 +109,10 @@ def test_save_virtual_and_physical_units_together(env):
             "periods": [{**_period(gas, capacity), "effective_from": start}],
         }
 
-    failed = client.post(
-        "/api/v1/power/units/with-physical",
-        headers=admin,
-        json={"unit": base, "physical_units": [physical("TST_VP2A"), physical("TST_VP2B", start="2019-01-01")]},
-    )
-    assert failed.status_code == 400, failed.text
-    assert failed.json()["error_code"] == "UNIT_OUT_OF_PLANT"
-    assert not db_manager.query("SELECT 1 FROM unit WHERE unit_code = 'TST_VP2'")
-    assert not db_manager.query("SELECT 1 FROM physical_unit WHERE physical_code LIKE 'TST_VP2%'")
-
     created = client.post(
         "/api/v1/power/units/with-physical",
         headers=admin,
-        json={"unit": base, "physical_units": [physical("TST_VP2A"), physical("TST_VP2B")]},
+        json={"unit": base, "physical_units": [physical("TST_VP2A"), physical("TST_VP2B", start="2019-01-01")]},
     )
     assert created.status_code == 200, created.text
     unit = created.json()["data"]
@@ -134,9 +130,7 @@ def test_save_virtual_and_physical_units_together(env):
         },
     )
     assert rolled_back.status_code == 400, rolled_back.text
-    current = next(
-        u for u in client.get("/api/v1/power/units", headers=admin).json()["data"] if u["unit_id"] == unit["unit_id"]
-    )
+    current = client.get(f"/api/v1/power/units/{unit['unit_id']}", headers=admin).json()["data"]
     assert current["unit_name"] == "TST_VP2"
     assert len(current["physical_units"]) == 2
 
@@ -172,7 +166,7 @@ def test_save_virtual_and_physical_units_together(env):
 
 def test_update_virtual_unit_code(env):
     admin, plant = env["admin"], env["plant"]
-    base = {"plant_id": plant["plant_id"], "unit_code": "TST_VP_CODE1", "unit_name": "TST_VP_CODE1"}
+    base = {"management_id": plant["management_id"], "unit_code": "TST_VP_CODE1", "unit_name": "TST_VP_CODE1"}
     created = client.post(
         "/api/v1/power/units/with-physical",
         headers=admin,
@@ -209,12 +203,13 @@ def test_update_virtual_unit_code(env):
 
 def test_migrated_units_keep_code_meter_and_gdis():
     admin = auth_header(login_ready(client, "admin"))
-    units = client.get("/api/v1/power/units", headers=admin).json()["data"]
-    cc = next((u for u in units if u["unit_name"] == "台中CC#1"), None)
+    found = client.get("/api/v1/power/pages/units", headers=admin, params={"q": "台中CC#1", "page_size": 20}).json()["data"]["items"]
+    cc = next((u for u in found if u["unit_name"] == "台中CC#1"), None)
     assert cc is not None
     assert cc["unit_code"]
     assert isinstance(cc.get("gdis_links"), list)
-    one = next((u for u in units if u["unit_name"] == "台中#10"), None)
+    ones = client.get("/api/v1/power/pages/units", headers=admin, params={"q": "台中#10", "page_size": 20}).json()["data"]["items"]
+    one = next((u for u in ones if u["unit_name"] == "台中#10"), None)
     if one:
         assert one["unit_code"]
         assert one.get("physical_units")

@@ -20,17 +20,17 @@ def _cleanup() -> None:
     db_manager.execute(
         """
         DELETE FROM gdis_unit_link
-        WHERE unit_number LIKE 'TST%'
+        WHERE gdis_unit_number LIKE 'TST%'
            OR gdis_unit_id IN (9900741, 9900746, 9900551, 9900856)
         """
     )
     db_manager.execute("DELETE FROM unit WHERE unit_code LIKE 'TST_%'")
-    db_manager.execute("DELETE FROM plant WHERE plant_code LIKE 'TST_%'")
+    db_manager.execute("DELETE FROM management WHERE management_code LIKE 'TST_%'")
 
 
-def _unit_payload(plant_id: int, fuel_id: int, code: str, name: str) -> dict:
+def _unit_payload(management_id: int, fuel_id: int, code: str, name: str) -> dict:
     return {
-        "plant_id": plant_id,
+        "management_id": management_id,
         "unit_code": code,
         "unit_name": name,
     }
@@ -42,24 +42,23 @@ def env():
     admin = auth_header(login_ready(client, "admin"))
     fuels = {f["fuel_code"]: f for f in client.get("/api/v1/power/fuels", headers=admin).json()["data"]}
     plant = client.post(
-        "/api/v1/power/plants",
+        "/api/v1/power/management",
         headers=admin,
         json={
-            "plant_code": "TST_GL",
-            "plant_name": "對照測試電廠",
+            "management_code": "TST_GL",
+            "management_name": "對照測試電廠",
             "ownership": "own",
-            "periods": [{"effective_from": "2090-01-01"}],
         },
     ).json()["data"]
     cc = client.post(
         "/api/v1/power/units",
         headers=admin,
-        json=_unit_payload(plant["plant_id"], fuels["gas"]["fuel_id"], "TST_CC", "TST_CC"),
+        json=_unit_payload(plant["management_id"], fuels["gas"]["fuel_id"], "TST_CC", "TST_CC"),
     ).json()["data"]
     body = client.post(
         "/api/v1/power/units",
         headers=admin,
-        json=_unit_payload(plant["plant_id"], fuels["gas"]["fuel_id"], "TST_BD", "TST_BD"),
+        json=_unit_payload(plant["management_id"], fuels["gas"]["fuel_id"], "TST_BD", "TST_BD"),
     ).json()["data"]
     yield {"admin": admin, "cc": cc, "body": body}
     _cleanup()
@@ -67,13 +66,14 @@ def env():
 
 def test_live_cc_returns_two_links_and_st_number_maps_back():
     admin = auth_header(login_ready(client, "admin"))
-    units = client.get("/api/v1/power/units", headers=admin).json()["data"]
-    cc = next((u for u in units if u["unit_name"] == "台中CC#1"), None)
+    found_cc = client.get("/api/v1/power/pages/units", headers=admin, params={"q": "台中CC#1", "page_size": 20}).json()["data"]["items"]
+    cc = next((u for u in found_cc if u["unit_name"] == "台中CC#1"), None)
     assert cc is not None
-    numbers = {link["unit_number"] for link in cc["gdis_links"]}
+    numbers = {link["gdis_unit_number"] for link in cc["gdis_links"]}
     assert numbers >= {"741", "746"}
     assert len(cc["gdis_links"]) >= 2
-    found = [u for u in units if any(link["unit_number"] == "746" for link in u.get("gdis_links") or [])]
+    by_number = client.get("/api/v1/power/pages/units", headers=admin, params={"q": "746", "page_size": 20}).json()["data"]["items"]
+    found = [u for u in by_number if any(link["gdis_unit_number"] == "746" for link in u.get("gdis_links") or [])]
     assert len(found) == 1
     assert found[0]["unit_id"] == cc["unit_id"]
     assert found[0]["unit_code"] == "741"
@@ -86,33 +86,32 @@ def test_cc_unit_returns_two_links(env):
         res = client.post(
             f"/api/v1/power/units/{unit_id}/gdis-links",
             headers=admin,
-            json={"gdis_unit_id": gid, "unit_number": number, "link_role": "C", "unit_name": name},
+            json={"gdis_unit_id": gid, "gdis_unit_number": number, "link_role": "C", "gdis_unit_name": name},
         )
         assert res.status_code == 200, res.text
-    listed = client.get("/api/v1/power/units", headers=admin).json()["data"]
-    unit = next(u for u in listed if u["unit_id"] == unit_id)
-    assert {link["unit_number"] for link in unit["gdis_links"]} == {NUM_GT, NUM_ST}
-    found = [u for u in listed if any(link["unit_number"] == NUM_ST for link in u.get("gdis_links") or [])]
+    unit = client.get(f"/api/v1/power/units/{unit_id}", headers=admin).json()["data"]
+    assert {link["gdis_unit_number"] for link in unit["gdis_links"]} == {NUM_GT, NUM_ST}
+    listed = client.get("/api/v1/power/pages/units", headers=admin, params={"q": NUM_ST, "page_size": 20}).json()["data"]["items"]
+    found = [u for u in listed if any(link["gdis_unit_number"] == NUM_ST for link in u.get("gdis_links") or [])]
     assert len(found) == 1
     assert found[0]["unit_id"] == unit_id
 
 
-def test_duplicate_unit_number_rejected(env):
+def test_duplicate_gdis_unit_number_rejected(env):
     admin = env["admin"]
     unit_id = env["cc"]["unit_id"]
-    existing = client.get("/api/v1/power/units", headers=admin).json()["data"]
-    cc = next(u for u in existing if u["unit_id"] == unit_id)
-    if not any(link["unit_number"] == NUM_ST for link in cc.get("gdis_links") or []):
+    cc = client.get(f"/api/v1/power/units/{unit_id}", headers=admin).json()["data"]
+    if not any(link["gdis_unit_number"] == NUM_ST for link in cc.get("gdis_links") or []):
         created = client.post(
             f"/api/v1/power/units/{unit_id}/gdis-links",
             headers=admin,
-            json={"gdis_unit_id": GID_ST, "unit_number": NUM_ST, "link_role": "C", "unit_name": "TST ST"},
+            json={"gdis_unit_id": GID_ST, "gdis_unit_number": NUM_ST, "link_role": "C", "gdis_unit_name": "TST ST"},
         )
         assert created.status_code == 200, created.text
     res = client.post(
         f"/api/v1/power/units/{env['body']['unit_id']}/gdis-links",
         headers=admin,
-        json={"gdis_unit_id": GID_BODY, "unit_number": NUM_ST, "link_role": "B", "unit_name": "dup"},
+        json={"gdis_unit_id": GID_BODY, "gdis_unit_number": NUM_ST, "link_role": "B", "gdis_unit_name": "dup"},
     )
     assert res.status_code == 400
     assert res.json()["error_code"] == "UNIT_NUMBER_EXISTS"
@@ -124,7 +123,7 @@ def test_can_delete_last_body_link(env):
     created = client.post(
         f"/api/v1/power/units/{unit_id}/gdis-links",
         headers=admin,
-        json={"gdis_unit_id": GID_BODY, "unit_number": NUM_BODY, "link_role": "B", "unit_name": "TST body"},
+        json={"gdis_unit_id": GID_BODY, "gdis_unit_number": NUM_BODY, "link_role": "B", "gdis_unit_name": "TST body"},
     )
     assert created.status_code == 200, created.text
     deleted = client.delete(f"/api/v1/power/gdis-links/{GID_BODY}", headers=admin)

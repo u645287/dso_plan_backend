@@ -1,7 +1,8 @@
 """大修備轉容量情境：年度具名情境，不跟 commit 綁在一起。"""
 from __future__ import annotations
 
-from typing import Any, Optional
+import asyncio
+from typing import Any, Iterable, Optional
 
 from database.manager import db_manager
 from repository import outage_core as core
@@ -212,9 +213,21 @@ async def _pending_ids() -> frozenset:
     return frozenset(r["unit_id"] for r in rows)
 
 
-async def _unit_names() -> dict:
+def _id_csv(ids: Iterable) -> str:
+    return ",".join(str(int(i)) for i in ids)
+
+
+async def _unit_names(unit_ids: Optional[Iterable] = None) -> dict:
+    ids = None if unit_ids is None else [int(x) for x in unit_ids]
+    if ids is not None and not ids:
+        return {}
+    where = ""
+    params = None
+    if ids is not None:
+        where = "WHERE pu.physical_unit_id = ANY(CAST(string_to_array(:ids, ',') AS bigint[]))"
+        params = {"ids": _id_csv(ids)}
     rows = await db_manager.aquery(
-        """
+        f"""
         SELECT pu.physical_unit_id AS unit_id,
                CASE
                  WHEN pu.physical_name = u.unit_name THEN u.unit_name
@@ -222,9 +235,60 @@ async def _unit_names() -> dict:
                END AS unit_name
         FROM physical_unit pu
         JOIN unit u ON u.unit_id = pu.unit_id
-        """
+        {where}
+        """,
+        params,
     )
     return {r["unit_id"]: r["unit_name"] for r in rows}
+
+
+_INPUT_CACHE: dict = {"stamp": None, "pending": None, "periods": None, "names": None}
+
+
+def _stamp_key(row: dict) -> tuple:
+    def _txt(value):
+        return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+    return (
+        int(row["pup_max"]),
+        int(row["pup_n"]),
+        _txt(row["pp_max"]),
+        int(row["pp_n"]),
+        _txt(row["fuel_ts"]),
+        _txt(row["unit_ts"]),
+        _txt(row["pu_ts"]),
+    )
+
+
+async def _reserve_stamp() -> tuple:
+    rows = await db_manager.aquery(
+        """
+        SELECT
+          (SELECT COALESCE(MAX(period_id), 0) FROM physical_unit_period) AS pup_max,
+          (SELECT COUNT(*) FROM physical_unit_period) AS pup_n,
+          (SELECT COALESCE(MAX(updated_at), TIMESTAMPTZ 'epoch') FROM management) AS pp_max,
+          (SELECT COUNT(*) FROM management) AS pp_n,
+          (SELECT COALESCE(MAX(updated_at), TIMESTAMPTZ 'epoch') FROM fuel) AS fuel_ts,
+          (SELECT COALESCE(MAX(updated_at), TIMESTAMPTZ 'epoch') FROM unit) AS unit_ts,
+          (SELECT COALESCE(MAX(updated_at), TIMESTAMPTZ 'epoch') FROM physical_unit) AS pu_ts
+        """
+    )
+    return _stamp_key(rows[0])
+
+
+async def awarm_inputs() -> None:
+    await _reserve_inputs()
+
+
+async def _reserve_inputs() -> tuple[frozenset, dict, dict]:
+    stamp = await _reserve_stamp()
+    if _INPUT_CACHE["stamp"] == stamp and _INPUT_CACHE["periods"] is not None:
+        return _INPUT_CACHE["pending"], _INPUT_CACHE["periods"], _INPUT_CACHE["names"]
+    pending = await _pending_ids()
+    periods = await vcs.areserve_periods(pending)
+    names = await _unit_names(periods.keys())
+    _INPUT_CACHE.update(stamp=stamp, pending=pending, periods=periods, names=names)
+    return pending, periods, names
 
 
 async def _main_blocks(year: int) -> tuple[list[dict], list[dict], Optional[int]]:
@@ -271,23 +335,31 @@ async def acompute(
     commit_id: Optional[int] = None,
     adjustments: Optional[list[dict]] = None,
 ) -> dict:
-    scenario = await aget_scenario(year, scenario_id)
     used_commit = None
+    inputs_task = asyncio.create_task(_reserve_inputs())
+    scenario_task = asyncio.create_task(aget_scenario(year, scenario_id))
     if blocks is None:
+        snap_task = asyncio.create_task(
+            _commit_snapshot(year, commit_id) if commit_id is not None else _main_blocks(year)
+        )
+        scenario, snap, inputs = await asyncio.gather(scenario_task, snap_task, inputs_task)
         if commit_id is not None:
-            blocks, adjustments = await _commit_snapshot(year, commit_id)
+            blocks, adjustments = snap
             used_commit = commit_id
         else:
-            blocks, adjustments, used_commit = await _main_blocks(year)
-    elif adjustments is None:
-        adjustments = []
+            blocks, adjustments, used_commit = snap
+    else:
+        if adjustments is None:
+            adjustments = []
+        scenario, inputs = await asyncio.gather(scenario_task, inputs_task)
+    pending, periods, names = inputs
     result = reserve_calc.compute(
         year,
         scenario,
         blocks,
-        await vcs.unit_periods(),
-        await _pending_ids(),
-        await _unit_names(),
+        periods,
+        pending,
+        names,
         adjustments,
     )
     result["commit_id"] = used_commit

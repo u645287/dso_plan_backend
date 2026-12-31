@@ -44,7 +44,8 @@ def _hits_exempt(start: date, end: date, periods: list[dict]) -> bool:
     for p in periods:
         if not p.get("outage_exempt"):
             continue
-        if as_date(p["effective_from"]) < end and (p.get("effective_to") is None or start < as_date(p["effective_to"])):
+        p_start = as_date(p.get("effective_from"))
+        if p_start and p_start < end and (p.get("effective_to") is None or start < as_date(p["effective_to"])):
             return True
     return False
 
@@ -54,6 +55,7 @@ def _min_capacity(start: date, end: date, periods: list[dict]) -> Optional[float
         float(p["capacity_mw"])
         for p in periods
         if p.get("capacity_mw") is not None
+        and as_date(p.get("effective_from")) is not None
         and as_date(p["effective_from"]) < end
         and (p.get("effective_to") is None or start < as_date(p["effective_to"]))
     ]
@@ -78,8 +80,9 @@ def validate_blocks(
     unit_periods: dict[str, list[dict]],
     exempt: frozenset[str] = frozenset(),
     pending: frozenset[str] = frozenset(),
+    out_of_scope: frozenset[str] = frozenset(),
 ) -> list[dict]:
-    """回傳違規清單：每筆含 block_id、code、message。風力、光電、儲能機組不排大修。"""
+    """回傳違規清單：每筆含 block_id、code、message。大修只排自有電廠；風力、光電、儲能不排。"""
     issues: list[dict] = []
     ys, ye = date(year, 1, 1), date(year + 1, 1, 1)
     per_unit: dict[str, list[tuple[date, date, str]]] = {}
@@ -104,6 +107,8 @@ def validate_blocks(
         if b["unit_id"] not in unit_periods:
             issues.append({"block_id": bid, "code": "UNKNOWN_UNIT", "message": "機組不存在"})
             continue
+        if b["unit_id"] in out_of_scope:
+            issues.append({"block_id": bid, "code": "OUT_OF_SCOPE", "message": "大修排程只安排自有電廠機組"})
         if b["unit_id"] in exempt or _hits_exempt(start, end, unit_periods[b["unit_id"]]):
             issues.append({"block_id": bid, "code": "EXEMPT_UNIT", "message": "風力、光電、儲能機組不排大修"})
         if b["unit_id"] in pending:

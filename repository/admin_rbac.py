@@ -148,6 +148,9 @@ async def aupdate_role_permissions(role_id: str, permissions: list[str]) -> dict
     detail = await aget_role(role_id)
     if not detail:
         raise ValueError("ROLE_NOT_FOUND")
+    from repository.auth import invalidate_me
+
+    invalidate_me()
     return detail
 
 

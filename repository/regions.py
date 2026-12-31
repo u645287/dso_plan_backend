@@ -95,8 +95,8 @@ async def alist_scenarios() -> dict:
         counties = await tx.query(
             """
             SELECT c.county_id, c.county_name, c.sort_order,
-                   (SELECT count(*) FROM plant p
-                    WHERE p.county = c.county_name OR p.grid_county = c.county_name) AS plant_count
+                   (SELECT count(*) FROM management p
+                    WHERE p.county = c.county_name OR p.grid_county = c.county_name) AS management_count
             FROM county c
             ORDER BY c.sort_order, c.county_id
             """
@@ -105,7 +105,7 @@ async def alist_scenarios() -> dict:
             "SELECT scenario_id, county_id, region_code, sort_order FROM scenario_county ORDER BY sort_order, county_id"
         )
     for c in counties:
-        c["plant_count"] = int(c["plant_count"])
+        c["management_count"] = int(c["management_count"])
     county_by_id = {c["county_id"]: c for c in counties}
     region_by_code = {r["region_code"]: {**r, "counties": []} for r in regions}
     assigned: set = set()
@@ -294,10 +294,10 @@ async def arename_county(county_id: int, name: str) -> dict:
         ):
             raise ValueError("COUNTY_EXISTS")
         old = current[0]["county_name"]
-        constraints = "plant_county_fk, plant_grid_county_fkey, unit_county_fkey, unit_grid_county_fkey"
+        constraints = "management_county_fk, management_grid_county_fkey, unit_county_fkey, unit_grid_county_fkey"
         if old != name:
             await tx.execute(f"SET CONSTRAINTS {constraints} DEFERRED")
-            for table in ("plant", "unit"):
+            for table in ("management", "unit"):
                 await tx.execute(
                     f"""
                     UPDATE {table} SET
@@ -371,7 +371,7 @@ async def adelete_county(county_id: int) -> dict:
         name = rows[0]["county_name"]
         if await tx.query(
             """
-            SELECT 1 FROM plant WHERE county = :n OR grid_county = :g
+            SELECT 1 FROM management WHERE county = :n OR grid_county = :g
             UNION ALL
             SELECT 1 FROM unit WHERE county = :n OR grid_county = :g
             LIMIT 1

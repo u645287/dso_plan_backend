@@ -1,12 +1,16 @@
 """首頁助理專用的唯讀查詢。這裡的函式一律只 SELECT，不得建立或修改任何資料。"""
 from __future__ import annotations
 
+import time
 from datetime import date, datetime
 from typing import Optional
 
 from database.manager import db_manager
 from repository import outage_core as core
-from repository.periods import as_date, derive_status
+from repository.periods import as_date, derive_status, resolve_physical_periods
+
+_CATALOG_TTL = 30.0
+_catalog_cache: tuple[float, dict[str, dict]] | None = None
 
 
 def _iso(value) -> Optional[str]:
@@ -62,32 +66,40 @@ async def aresolve_ref(year: int, ref: str) -> Optional[dict]:
     }
 
 
+def invalidate_unit_catalog() -> None:
+    global _catalog_cache
+    _catalog_cache = None
+
+
 async def aunit_catalog() -> dict[str, dict]:
     """unit_id → 機組、電廠、燃料名稱與生效期間（供方塊與差異換成可讀名稱）。"""
+    global _catalog_cache
+    now = time.monotonic()
+    if _catalog_cache and now - _catalog_cache[0] < _CATALOG_TTL:
+        return _catalog_cache[1]
     units = await db_manager.aquery(
         """
         SELECT pu.physical_unit_id AS unit_id, pu.physical_code AS unit_code, pu.physical_name AS unit_name,
                u.unit_id AS virtual_unit_id, u.unit_code AS virtual_unit_code, u.unit_name AS virtual_unit_name,
-               p.plant_name,
+               p.management_name, u.management_id,
                (
                    SELECT f.fuel_name
-                   FROM physical_unit_period pup
-                   JOIN fuel f ON f.fuel_id = pup.primary_fuel_id
-                   WHERE pup.physical_unit_id = pu.physical_unit_id
-                   ORDER BY pup.effective_from DESC
-                   LIMIT 1
+                   FROM fuel f
+                   WHERE f.fuel_id = u.primary_fuel_id
                ) AS fuel_name
         FROM physical_unit pu
         JOIN unit u ON u.unit_id = pu.unit_id
-        JOIN plant p ON p.plant_id = u.plant_id
+        JOIN management p ON p.management_id = u.management_id
         """
     )
     periods = await db_manager.aquery(
         """
         SELECT pup.physical_unit_id AS unit_id, pup.effective_from, pup.effective_to, pup.status, pup.capacity_mw,
-               pup.primary_fuel_id, pup.secondary_fuel_id, f.fuel_name AS primary_fuel_name
+               u.primary_fuel_id, u.secondary_fuel_id, f.fuel_name AS primary_fuel_name
         FROM physical_unit_period pup
-        JOIN fuel f ON f.fuel_id = pup.primary_fuel_id
+        JOIN physical_unit pu ON pu.physical_unit_id = pup.physical_unit_id
+        JOIN unit u ON u.unit_id = pu.unit_id
+        LEFT JOIN fuel f ON f.fuel_id = u.primary_fuel_id
         ORDER BY pup.effective_from
         """
     )
@@ -95,13 +107,17 @@ async def aunit_catalog() -> dict[str, dict]:
     for p in periods:
         if p["unit_id"] in out:
             out[p["unit_id"]]["periods"].append({**p, "capacity_mw": float(p["capacity_mw"])})
+    for item in out.values():
+        item["periods"] = resolve_physical_periods(item["periods"])
+    _catalog_cache = (now, out)
     return out
 
 
 def capacity_on(periods: list[dict], day: date) -> Optional[float]:
     for p in periods:
         end = as_date(p.get("effective_to"))
-        if as_date(p["effective_from"]) <= day and (end is None or day < end):
+        start = as_date(p.get("effective_from"))
+        if (start is None or start <= day) and (end is None or day < end):
             return float(p["capacity_mw"])
     return None
 

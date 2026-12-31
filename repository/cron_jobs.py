@@ -6,12 +6,17 @@ CATALOG = {
     "demo_heartbeat": {
         "name": "示範心跳",
         "task_name": "tasks.task.demo_heartbeat_task",
-        "default_cron": "* * * * *",
+        "default_cron": "*/15 * * * *",
     },
     "assistant_purge": {
         "name": "清除過期助理對話",
         "task_name": "tasks.task.assistant_purge_task",
         "default_cron": "30 3 * * *",
+    },
+    "gdis_purchase_sync": {
+        "name": "GDIS 同步",
+        "task_name": "tasks.task.gdis_purchase_sync_task",
+        "default_cron": "0 4 * * *",
     },
 }
 

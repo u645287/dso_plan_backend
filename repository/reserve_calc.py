@@ -7,6 +7,8 @@ from typing import Iterable, Optional
 from repository.outage_core import normalize_adjust, normalize_block
 from repository.periods import FAR_FUTURE, as_date
 
+_OPEN = object()
+
 
 def _num(value, default: float = 0.0) -> float:
     if value is None or value == "":
@@ -24,13 +26,8 @@ def _uid(value):
         return value
 
 
-def _cover(day: date, periods: Iterable[dict]) -> Optional[dict]:
-    for p in periods:
-        start = as_date(p["effective_from"])
-        end = as_date(p.get("effective_to")) or FAR_FUTURE
-        if start is not None and start <= day < end:
-            return p
-    return None
+def _span(start, end) -> tuple[Optional[date], date]:
+    return as_date(start), as_date(end) or FAR_FUTURE
 
 
 def _peak(
@@ -57,6 +54,14 @@ def _peak(
     }
 
 
+def _clip_days(start: date, end: date, year_start: date, year_end: date) -> tuple[int, int]:
+    left = max(start, year_start)
+    right = min(end, year_end)
+    if left >= right:
+        return 0, 0
+    return (left - year_start).days, (right - year_start).days
+
+
 def compute(
     year: int,
     scenario: dict,
@@ -69,33 +74,183 @@ def compute(
     """回傳每日日／夜備轉率與全年摘要。負載缺資料的日子 rate 為空。"""
     pending_ids = {_uid(x) for x in pending}
     names = unit_names or {}
-    periods_by_unit = {_uid(k): v for k, v in unit_periods.items()}
-    demand = list(scenario.get("demand") or [])
+    year_start = date(year, 1, 1)
+    year_end = date(year + 1, 1, 1)
+    n_days = (year_end - year_start).days
+
+    parsed_units: dict = {}
+    for key, rows in unit_periods.items():
+        uid = _uid(key)
+        if uid in pending_ids:
+            continue
+        periods = []
+        for raw in rows or []:
+            start, end = _span(raw.get("effective_from"), raw.get("effective_to"))
+            if start is None:
+                continue
+            cap = raw.get("capacity_mw")
+            periods.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "capacity_mw": None if cap is None else float(cap),
+                    "outage_exempt": bool(raw.get("outage_exempt")),
+                }
+            )
+        if not periods or all(p["outage_exempt"] for p in periods):
+            continue
+        parsed_units[uid] = periods
+
+    demand = []
+    for raw in scenario.get("demand") or []:
+        start, end = _span(raw.get("effective_from"), raw.get("effective_to"))
+        if start is None:
+            continue
+        demand.append((start, end, raw))
     default_th = _num(scenario.get("default_threshold_pct"), 10.0)
-    adjust_blocks = [normalize_adjust(a) for a in (adjustments or [])]
+
+    parsed_adjust = []
+    for raw in adjustments or []:
+        adj = normalize_adjust(raw)
+        start, end = _span(adj["start"], adj["end"])
+        if start is None:
+            continue
+        parsed_adjust.append((start, end, adj))
 
     by_unit: dict = {}
     for raw in blocks:
-        b = normalize_block(raw)
-        by_unit.setdefault(_uid(b["unit_id"]), []).append(b)
+        block = normalize_block(raw)
+        start, end = _span(block["start"], block["end"])
+        if start is None:
+            continue
+        by_unit.setdefault(_uid(block["unit_id"]), []).append((start, end, block))
+
+    units_mw = [0.0] * n_days
+    day_cap: list[dict] = [{} for _ in range(n_days)]
+    for uid, periods in parsed_units.items():
+        covering = [_OPEN] * n_days
+        for period in periods:
+            i0, i1 = _clip_days(period["start"], period["end"], year_start, year_end)
+            for i in range(i0, i1):
+                if covering[i] is _OPEN:
+                    covering[i] = period
+        for i, period in enumerate(covering):
+            if period is _OPEN or period["outage_exempt"] or period["capacity_mw"] is None:
+                continue
+            cap = period["capacity_mw"]
+            day_cap[i][uid] = cap
+            units_mw[i] += cap
+
+    outages: list[list[dict]] = [[] for _ in range(n_days)]
+    for uid in parsed_units:
+        unit_blocks = by_unit.get(uid)
+        if not unit_blocks:
+            continue
+        hit_days = [None] * n_days
+        for start, end, block in unit_blocks:
+            i0, i1 = _clip_days(start, end, year_start, year_end)
+            for i in range(i0, i1):
+                if hit_days[i] is None:
+                    hit_days[i] = block
+        for i, hit in enumerate(hit_days):
+            if hit is None:
+                continue
+            cap = day_cap[i].get(uid)
+            if cap is None:
+                continue
+            if hit["outage_mw"] is None:
+                deducted = cap
+                full = True
+            else:
+                deducted = min(cap, float(hit["outage_mw"]))
+                full = False
+            if deducted <= 0:
+                continue
+            units_mw[i] -= deducted
+            outages[i].append(
+                {
+                    "unit_id": uid,
+                    "unit_name": names.get(uid) or names.get(str(uid)),
+                    "capacity_mw": round(cap, 6),
+                    "deducted_mw": round(deducted, 6),
+                    "full": full,
+                }
+            )
+
+    demand_by_day: list[Optional[dict]] = [None] * n_days
+    for start, end, row in demand:
+        i0, i1 = _clip_days(start, end, year_start, year_end)
+        for i in range(i0, i1):
+            if demand_by_day[i] is None:
+                demand_by_day[i] = row
+
+    adj_day: list[list[dict]] = [[] for _ in range(n_days)]
+    adj_night: list[list[dict]] = [[] for _ in range(n_days)]
+    for start, end, adj in parsed_adjust:
+        i0, i1 = _clip_days(start, end, year_start, year_end)
+        item_day = {"name": adj.get("name") or "", "mw": _num(adj.get("day_mw"))}
+        item_night = {"name": adj.get("name") or "", "mw": _num(adj.get("night_mw"))}
+        for i in range(i0, i1):
+            adj_day[i].append(item_day)
+            adj_night[i].append(item_night)
 
     days: list[dict] = []
-    cursor = date(year, 1, 1)
-    last = date(year + 1, 1, 1)
-    while cursor < last:
-        days.append(
-            _one_day(
-                cursor,
-                demand,
-                default_th,
-                adjust_blocks,
-                periods_by_unit,
-                pending_ids,
-                by_unit,
-                names,
+    for i in range(n_days):
+        day = year_start + timedelta(days=i)
+        iso = day.isoformat()
+        available = max(0.0, units_mw[i])
+        load_row = demand_by_day[i]
+        day_outages = outages[i]
+        if load_row is None:
+            days.append(
+                {
+                    "date": iso,
+                    "missing": True,
+                    "day": None,
+                    "night": None,
+                    "min_rate": None,
+                    "min_peak": None,
+                    "short": False,
+                    "outages": day_outages,
+                    "units_mw": round(available, 6),
+                    "threshold": default_th,
+                }
             )
+            continue
+        day_peak = _peak(
+            _num(load_row["day_load_mw"]),
+            available,
+            _num(load_row.get("day_solar_mw")),
+            _num(load_row.get("day_wind_mw")),
+            adj_day[i],
+            default_th,
         )
-        cursor += timedelta(days=1)
+        night_peak = _peak(
+            _num(load_row["night_load_mw"]),
+            available,
+            _num(load_row.get("night_solar_mw")),
+            _num(load_row.get("night_wind_mw")),
+            adj_night[i],
+            default_th,
+        )
+        if day_peak["rate"] <= night_peak["rate"]:
+            min_rate, min_peak = day_peak["rate"], "day"
+        else:
+            min_rate, min_peak = night_peak["rate"], "night"
+        days.append(
+            {
+                "date": iso,
+                "missing": False,
+                "day": day_peak,
+                "night": night_peak,
+                "min_rate": min_rate,
+                "min_peak": min_peak,
+                "short": day_peak["short"] or night_peak["short"],
+                "outages": day_outages,
+                "units_mw": round(available, 6),
+                "threshold": default_th,
+            }
+        )
 
     rated = [d for d in days if d["min_rate"] is not None]
     lowest = min(rated, key=lambda d: (d["min_rate"], d["date"])) if rated else None
@@ -114,111 +269,4 @@ def compute(
             "short_dates": short_days,
             "missing_days": len(missing_days),
         },
-    }
-
-
-def _one_day(
-    day: date,
-    demand: list[dict],
-    threshold: float,
-    adjustments: list[dict],
-    unit_periods: dict,
-    pending_ids: set,
-    by_unit: dict,
-    names: dict,
-) -> dict:
-    iso = day.isoformat()
-
-    units_mw = 0.0
-    outages: list[dict] = []
-    for unit_id, periods in unit_periods.items():
-        if unit_id in pending_ids:
-            continue
-        covering = _cover(day, periods)
-        if covering is None or covering.get("outage_exempt"):
-            continue
-        cap = covering.get("capacity_mw")
-        if cap is None:
-            continue
-        cap = float(cap)
-        deducted = 0.0
-        full = False
-        for b in by_unit.get(unit_id, []):
-            start, end = as_date(b["start"]), as_date(b["end"])
-            if start is None or end is None or not (start <= day < end):
-                continue
-            if b["outage_mw"] is None:
-                deducted = cap
-                full = True
-            else:
-                deducted = min(cap, float(b["outage_mw"]))
-            break
-        available = max(0.0, cap - deducted)
-        units_mw += available
-        if deducted > 0:
-            outages.append(
-                {
-                    "unit_id": unit_id,
-                    "unit_name": names.get(unit_id) or names.get(str(unit_id)),
-                    "capacity_mw": round(cap, 6),
-                    "deducted_mw": round(deducted, 6),
-                    "full": full,
-                }
-            )
-
-    adj_day = []
-    adj_night = []
-    for adj in adjustments:
-        start, end = as_date(adj["start"]), as_date(adj["end"])
-        if start is None or end is None or not (start <= day < end):
-            continue
-        adj_day.append({"name": adj.get("name") or "", "mw": _num(adj.get("day_mw"))})
-        adj_night.append({"name": adj.get("name") or "", "mw": _num(adj.get("night_mw"))})
-
-    load_row = _cover(day, demand)
-    if load_row is None:
-        return {
-            "date": iso,
-            "missing": True,
-            "day": None,
-            "night": None,
-            "min_rate": None,
-            "min_peak": None,
-            "short": False,
-            "outages": outages,
-            "units_mw": round(units_mw, 6),
-            "threshold": threshold,
-        }
-
-    day_peak = _peak(
-        _num(load_row["day_load_mw"]),
-        units_mw,
-        _num(load_row.get("day_solar_mw")),
-        _num(load_row.get("day_wind_mw")),
-        adj_day,
-        threshold,
-    )
-    night_peak = _peak(
-        _num(load_row["night_load_mw"]),
-        units_mw,
-        _num(load_row.get("night_solar_mw")),
-        _num(load_row.get("night_wind_mw")),
-        adj_night,
-        threshold,
-    )
-    if day_peak["rate"] <= night_peak["rate"]:
-        min_rate, min_peak = day_peak["rate"], "day"
-    else:
-        min_rate, min_peak = night_peak["rate"], "night"
-    return {
-        "date": iso,
-        "missing": False,
-        "day": day_peak,
-        "night": night_peak,
-        "min_rate": min_rate,
-        "min_peak": min_peak,
-        "short": day_peak["short"] or night_peak["short"],
-        "outages": outages,
-        "units_mw": round(units_mw, 6),
-        "threshold": threshold,
     }

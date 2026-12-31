@@ -11,11 +11,12 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse, ORJSONResponse
 
 from api_response import ApiError, fail
 from config import get_settings
-from health_checks import collect_deps
+from health_checks import acollect_deps
 from logsetting.log_utils import log_error
 from routers.admin import router as admin_router
 from routers.assistant import router as assistant_router
@@ -50,11 +51,31 @@ _OPERATOR_ROUTERS = (demo_operator_router,)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print(f"=== dso_plan API 啟動（APP_ROLE={_role} port={settings.listen_port}）===")
+    from database.manager import db_manager
+
+    await db_manager.awarm(2)
+    if _role == "web":
+        from repository.reserve_scenario import awarm_inputs
+
+        await awarm_inputs()
+        from repository.outage_vcs import awarm_screen
+
+        await awarm_screen()
+        from assistant.help import apreheat
+
+        await apreheat()
+        from assistant.llm import schedule_warm
+
+        schedule_warm()
     try:
         yield
     finally:
+        from assistant.help.embed import aclose as close_embed
+        from assistant.llm import aclose as close_llm
         from database.manager import db_manager
 
+        await close_embed()
+        await close_llm()
         await db_manager.adispose()
         print(f"=== dso_plan API 關閉（APP_ROLE={_role}）===")
 
@@ -63,8 +84,23 @@ app = FastAPI(
     title="計劃組 Web API" if _role == "web" else "計劃組 Operator API",
     version="0.1.0",
     lifespan=lifespan,
+    default_response_class=ORJSONResponse,
 )
 
+class _SkipSseGzip:
+    def __init__(self, app):
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=1000)
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path") or ""
+        if scope.get("type") == "http" and path.endswith("/messages") and scope.get("method") == "POST":
+            await self.app(scope, receive, send)
+            return
+        await self.gzip(scope, receive, send)
+
+
+app.add_middleware(_SkipSseGzip)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
@@ -117,7 +153,7 @@ async def health():
 
 @app.get("/health/deps")
 async def health_deps():
-    payload = collect_deps()
+    payload = await acollect_deps()
     status = 200 if payload["ok"] else 503
     return JSONResponse(status_code=status, content=payload)
 

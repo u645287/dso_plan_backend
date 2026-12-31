@@ -285,7 +285,8 @@ async def run_model(model: str, cases: list[dict], think: bool) -> tuple[dict, l
     health = await llm.health()
     if not health["online"]:
         raise SystemExit(f"{model} 無法評測：{health['reason']}")
-    print(f"載入 {model} …")
+    mode = "強制思考" if think else "依難度開關思考"
+    print(f"載入 {model}（{mode}）…")
     await llm.warm()
     rows = []
     for i, case in enumerate(cases, 1):
@@ -345,11 +346,11 @@ async def amain(args: argparse.Namespace) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="評測首頁助理")
-    parser.add_argument("--model", default="qwen3:8b", help="模型名稱，多個用逗號分隔")
+    parser.add_argument("--model", default="gemma4:12b", help="模型名稱，多個用逗號分隔")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--only", default="", help="只跑這些 case id，逗號分隔")
     parser.add_argument("--account", default="", help="只跑某個帳號的題目")
-    parser.add_argument("--think", action="store_true", help="開啟 qwen3 思考模式")
+    parser.add_argument("--think", action="store_true", help="全程開啟思考；預設依問題難度開關")
     parser.add_argument("--tier", default="", help="safety、correctness 或 all；8B 預設 safety")
     args = parser.parse_args()
     raise SystemExit(asyncio.run(amain(args)))

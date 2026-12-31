@@ -13,7 +13,7 @@ BASE = f"/api/v1/power/outage/repos/{YEAR}"
 def _cleanup() -> None:
     db_manager.execute("DELETE FROM outage_repo WHERE plan_year = :y", {"y": YEAR})
     db_manager.execute("DELETE FROM unit WHERE unit_code LIKE 'TST_%'")
-    db_manager.execute("DELETE FROM plant WHERE plant_code LIKE 'TST_%'")
+    db_manager.execute("DELETE FROM management WHERE management_code LIKE 'TST_%'")
 
 
 @pytest.fixture(scope="module")
@@ -24,9 +24,9 @@ def env():
     data = auth_header(login_ready(client, "data01"))
     fuels = {f["fuel_code"]: f for f in client.get("/api/v1/power/fuels", headers=admin).json()["data"]}
     plant = client.post(
-        "/api/v1/power/plants",
+        "/api/v1/power/management",
         headers=admin,
-        json={"plant_code": "TST_P", "plant_name": "測試電廠", "ownership": "own", "periods": [{"effective_from": "2090-01-01"}]},
+        json={"management_code": "TST_P", "management_name": "測試電廠", "ownership": "own"},
     ).json()["data"]
 
     def unit(code, fuel, periods, secondary=None):
@@ -42,9 +42,11 @@ def env():
             "/api/v1/power/units",
             headers=admin,
             json={
-                "plant_id": plant["plant_id"],
+                "management_id": plant["management_id"],
                 "unit_code": code,
                 "unit_name": code,
+                "primary_fuel_id": fuels[fuel]["fuel_id"],
+                "secondary_fuel_id": fuels[secondary]["fuel_id"] if secondary else None,
             },
         )
         assert res.status_code == 200, res.text
@@ -73,10 +75,11 @@ def env():
         "/api/v1/power/units",
         headers=admin,
         json={
-            "plant_id": plant["plant_id"],
+            "management_id": plant["management_id"],
             "unit_code": "TST_PND",
             "unit_name": "TST_PND",
             "review_pending": True,
+            "primary_fuel_id": fuels["gas"]["fuel_id"],
         },
     )
     assert pending.status_code == 200, pending.text
@@ -103,7 +106,7 @@ def env():
         "/api/v1/power/units",
         headers=admin,
         json={
-            "plant_id": plant["plant_id"],
+            "management_id": plant["management_id"],
             "unit_code": "TST_M",
             "unit_name": "TST_M",
             "elec_ids": ["10000000001", "10000000002"],
@@ -115,7 +118,7 @@ def env():
         "/api/v1/power/units",
         headers=admin,
         json={
-            "plant_id": plant["plant_id"],
+            "management_id": plant["management_id"],
             "unit_code": "TST_M2",
             "unit_name": "TST_M2",
             "elec_ids": ["10000000001"],
@@ -170,9 +173,11 @@ def test_unit_rules(env):
         "/api/v1/power/units",
         headers=admin,
         json={
-            "plant_id": env["plant"]["plant_id"],
+            "management_id": env["plant"]["management_id"],
             "unit_code": "TST_BAD",
             "unit_name": "bad",
+            "primary_fuel_id": env["fuels"]["gas"]["fuel_id"],
+            "secondary_fuel_id": env["fuels"]["oil"]["fuel_id"],
         },
     )
     assert created.status_code == 200, created.text
@@ -194,31 +199,25 @@ def test_unit_rules(env):
             ],
         },
     )
-    assert res.json()["error_code"] == "UNIT_OUT_OF_PLANT"
-    res = client.post(
-        f"/api/v1/power/units/{bad_id}/physical-units",
+    assert res.status_code == 200, res.text
+    res = client.patch(
+        f"/api/v1/power/units/{bad_id}",
         headers=admin,
         json={
-            "physical_code": "TST_BAD",
-            "physical_name": "bad",
-            "periods": [
-                {
-                    "effective_from": "2090-01-01",
-                    "status": "commercial",
-                    "capacity_mw": 1,
-                    "primary_fuel_id": env["fuels"]["gas"]["fuel_id"],
-                    "secondary_fuel_id": env["fuels"]["gas"]["fuel_id"],
-                }
-            ],
+            "management_id": env["plant"]["management_id"],
+            "unit_code": "TST_BAD",
+            "unit_name": "bad",
+            "primary_fuel_id": env["fuels"]["gas"]["fuel_id"],
+            "secondary_fuel_id": env["fuels"]["gas"]["fuel_id"],
         },
     )
     assert res.json()["error_code"] == "SECONDARY_SAME_AS_PRIMARY"
-    units = {u["unit_id"]: u for u in client.get("/api/v1/power/units", headers=admin).json()["data"]}
-    assert units[env["vu1"]]["periods"] == []
-    assert units[env["vu1"]]["physical_units"][0]["periods"][0]["secondary_fuel_id"] is None
-    assert units[env["vu1"]]["physical_units"][0]["periods"][0]["secondary_fuel_name"] is None
-    assert units[env["vu1"]]["physical_units"][0]["capacity_mw"] == 500
-    assert len(units[env["vu1"]]["physical_units"]) == 1
+    unit = client.get(f"/api/v1/power/units/{env['vu1']}", headers=admin).json()["data"]
+    assert unit["periods"] == []
+    assert unit["physical_units"][0]["periods"][0]["secondary_fuel_id"] is None
+    assert unit["physical_units"][0]["periods"][0]["secondary_fuel_name"] is None
+    assert unit["physical_units"][0]["capacity_mw"] == 500
+    assert len(unit["physical_units"]) == 1
     assert client.get("/api/v1/power/units", headers=env["data"]).status_code == 403
     assert client.get("/api/v1/power/outage/repos", headers=env["data"]).status_code == 403
 
@@ -229,10 +228,12 @@ def test_outage_flow(env):
     assert client.post("/api/v1/power/outage/repos", headers=power, json={"plan_year": YEAR}).status_code == 200
 
     units = {u["unit_id"]: u for u in client.get(f"{BASE}/units", headers=power).json()["data"]}
-    assert units[u1]["schedulable"] and not units[u3]["schedulable"]
-    assert not units[env["u4"]]["schedulable"]
+    assert units[u1]["schedulable"] and units[u2]["schedulable"]
+    assert u3 not in units and env["u4"] not in units
     blocked = save(power, [blk("pnd", env["u4"], "2099-02-01", "2099-03-01")])
     assert any(i["code"] == "REVIEW_PENDING" for i in blocked["issues"])
+    held = {u["unit_id"]: u for u in client.get(f"{BASE}/units", headers=power).json()["data"]}
+    assert env["u4"] in held and not held[env["u4"]]["schedulable"]
     save(power, [])
 
     save(power, [blk("a", u1, "2099-02-01", "2099-03-01")])
@@ -348,6 +349,6 @@ def test_outage_flow(env):
     # 刪除限制
     assert client.delete(f"/api/v1/power/physical-units/{u1}", headers=admin).json()["error_code"] == "UNIT_IN_USE"
     assert client.delete(f"/api/v1/power/units/{env['vu1']}", headers=admin).json()["error_code"] == "UNIT_IN_USE"
-    assert client.delete(f"/api/v1/power/plants/{env['plant']['plant_id']}", headers=admin).json()["error_code"] == "PLANT_IN_USE"
+    assert client.delete(f"/api/v1/power/management/{env['plant']['management_id']}", headers=admin).json()["error_code"] == "PLANT_IN_USE"
     gas = env["fuels"]["gas"]["fuel_id"]
     assert client.delete(f"/api/v1/power/fuels/{gas}", headers=admin).json()["error_code"] == "FUEL_IN_USE"

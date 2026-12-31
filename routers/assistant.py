@@ -1,8 +1,8 @@
-import asyncio
-import json
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Request
+import orjson
+
+from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.responses import StreamingResponse
 
 from api_response import ApiError, ok
@@ -27,7 +27,6 @@ router = APIRouter(prefix=f"{settings.API_PREFIX}/assistant", tags=["首頁助�
 _PERM = "assistant.use"
 IdPath = Annotated[int, Path(ge=1)]
 ProposalPath = Annotated[str, Path(pattern=r"^[0-9a-fA-F-]{36}$")]
-_warming: set[asyncio.Task] = set()
 
 _SUGGESTIONS = (
     (None, "今天系統有什麼需要注意的？"),
@@ -57,9 +56,7 @@ async def status(user: dict = Depends(require_permission(_PERM)), model: llm_mod
     perms = set(user.get("permissions") or [])
     health = await model.health() if settings.ASSISTANT_ENABLED else {"online": False, "model": model.model, "reason": "DISABLED"}
     if health["online"]:
-        task = asyncio.create_task(model.warm())
-        _warming.add(task)
-        task.add_done_callback(_warming.discard)
+        llm_mod.schedule_warm(model)
     return ok(
         {
             **health,
@@ -80,9 +77,15 @@ async def create_conversation(body: ConversationCreateBody, user: dict = Depends
 
 
 @router.get("/conversations/{conversation_id}")
-async def get_conversation(conversation_id: IdPath, user: dict = Depends(require_permission(_PERM))):
+async def get_conversation(
+    conversation_id: IdPath,
+    limit: Annotated[int, Query(ge=1, le=100)] = 80,
+    before_id: Annotated[int | None, Query(ge=1)] = None,
+    user: dict = Depends(require_permission(_PERM)),
+):
     conv = await _owned(user, conversation_id)
-    return ok({**conv, "messages": await repo.alist_messages(conversation_id)})
+    page = await repo.alist_messages(str(conversation_id), limit=limit, before_id=before_id)
+    return ok({**conv, "messages": page["items"], "message_total": page["total"], "has_more": page["has_more"]})
 
 
 @router.patch("/conversations/{conversation_id}")
@@ -103,7 +106,8 @@ async def delete_conversation(conversation_id: IdPath, user: dict = Depends(requ
 
 
 def _sse(event: str, data: dict) -> str:
-    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+    payload = orjson.dumps(data, default=str).decode("utf-8")
+    return f"event: {event}\ndata: {payload}\n\n"
 
 
 @router.post("/conversations/{conversation_id}/messages")

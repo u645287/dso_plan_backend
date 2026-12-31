@@ -19,7 +19,7 @@ ADMIN = {
 
 def test_guard_allows_select_on_permitted_view():
     guarded = check(
-        "SELECT unit_name, plant_name FROM assistant_unit WHERE primary_fuel_name LIKE '%燃煤%'",
+        "SELECT unit_name, management_name FROM assistant_unit WHERE primary_fuel_name LIKE '%燃煤%'",
         view_names(ADMIN),
         limit=50,
     )

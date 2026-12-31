@@ -46,3 +46,9 @@ def insert_heartbeat() -> None:
         VALUES (now(), 'beat', 'heartbeat', 1)
         """
     )
+    db_manager.execute(
+        """
+        DELETE FROM ts_demo_sample
+        WHERE metric = 'heartbeat' AND ts < now() - interval '7 days'
+        """
+    )

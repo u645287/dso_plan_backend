@@ -1,4 +1,9 @@
+import time
+
 from database.manager import db_manager
+
+_MENU_TTL = 30.0
+_menu_rows: tuple[float, list[dict]] | None = None
 
 
 def _permitted(row: dict, allowed: set[str]) -> bool:
@@ -33,7 +38,11 @@ def _node(row: dict, children_map: dict[str, list[dict]], allowed: set[str]) -> 
     }
 
 
-async def alist_menus_for_permissions(permissions: list[str], role_code: str) -> list[dict]:
+async def _menu_rows_cached() -> list[dict]:
+    global _menu_rows
+    now = time.monotonic()
+    if _menu_rows and now - _menu_rows[0] < _MENU_TTL:
+        return _menu_rows[1]
     rows = await db_manager.aquery(
         """
         SELECT menu_key, parent_key, menu_name, path, section_code, permission_name, sort_order
@@ -41,6 +50,12 @@ async def alist_menus_for_permissions(permissions: list[str], role_code: str) ->
         ORDER BY sort_order, menu_key
         """
     )
+    _menu_rows = (now, rows)
+    return rows
+
+
+async def alist_menus_for_permissions(permissions: list[str], role_code: str) -> list[dict]:
+    rows = await _menu_rows_cached()
     allowed = set(permissions or [])
     children_map: dict[str, list[dict]] = {}
     tops: list[dict] = []

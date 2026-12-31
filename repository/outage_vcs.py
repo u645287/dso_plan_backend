@@ -1,8 +1,10 @@
 """大修排程版本庫：每個年度一個 repo，commit 存完整方塊快照。"""
 from __future__ import annotations
 
+import asyncio
 import re
-from typing import Any, Optional
+import time
+from typing import Any, Iterable, Optional
 
 from database.manager import db_manager
 from repository import outage_core as core
@@ -10,6 +12,9 @@ from repository.periods import overlaps_year
 
 MAIN = "main"
 _REF_NAME = re.compile(r"^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9_.\-/\u4e00-\u9fff]{0,63}$")
+_SCREEN_CACHE: dict[tuple, tuple] = {}
+_STAMP_CACHE: dict[tuple, tuple] = {}
+_STAMP_TTL = 2.0
 
 
 class VcsError(ValueError):
@@ -92,18 +97,65 @@ async def _graph(tx, repo_id: str) -> tuple[dict[str, list[str]], dict[str, str]
     return graph, created
 
 
-async def unit_periods(tx=None) -> dict[str, list[dict]]:
-    sql = """
+def _id_csv(ids: Iterable) -> str:
+    return ",".join(str(int(i)) for i in ids)
+
+
+def _as_unit_id(value) -> Optional[int]:
+    try:
+        uid = int(value)
+    except (TypeError, ValueError):
+        return None
+    return uid if uid >= 1 else None
+
+
+def _block_unit_ids(*groups: Optional[Iterable[dict]]) -> list[int]:
+    seen: set[int] = set()
+    out: list[int] = []
+    for blocks in groups:
+        for raw in blocks or []:
+            uid = _as_unit_id(raw.get("unit_id") if isinstance(raw, dict) else None)
+            if uid is None or uid in seen:
+                continue
+            seen.add(uid)
+            out.append(uid)
+    return out
+
+
+async def _query(tx, sql: str, params: Optional[dict] = None) -> list[dict]:
+    if tx is not None:
+        return await tx.query(sql, params)
+    return await db_manager.aquery(sql, params)
+
+
+def _ids_clause(column: str, ids: Optional[list[int]]) -> tuple[str, Optional[dict]]:
+    if ids is None:
+        return "", None
+    if not ids:
+        return "WHERE FALSE", None
+    return f"WHERE {column} = ANY(CAST(string_to_array(:ids, ',') AS bigint[]))", {"ids": _id_csv(ids)}
+
+
+async def unit_periods(tx=None, unit_ids: Optional[Iterable] = None) -> dict[int, list[dict]]:
+    from repository.periods import resolve_physical_periods
+
+    ids = None if unit_ids is None else [uid for uid in (_as_unit_id(x) for x in unit_ids) if uid is not None]
+    where, params = _ids_clause("pup.physical_unit_id", ids)
+    unit_where, unit_params = _ids_clause("pu.physical_unit_id", ids)
+    sql = f"""
         SELECT pup.physical_unit_id AS unit_id, pup.effective_from, pup.effective_to, pup.status,
-               pup.capacity_mw, f.outage_exempt
+               pup.capacity_mw, f.outage_exempt, u.management_id
         FROM physical_unit_period pup
-        JOIN fuel f ON f.fuel_id = pup.primary_fuel_id
-        ORDER BY pup.effective_from
+        LEFT JOIN fuel f ON f.fuel_id = pup.primary_fuel_id
+        JOIN physical_unit pu ON pu.physical_unit_id = pup.physical_unit_id
+        JOIN unit u ON u.unit_id = pu.unit_id
+        {where}
+        ORDER BY pup.effective_from NULLS FIRST
     """
-    rows = await (tx.query(sql) if tx else db_manager.aquery(sql))
-    out: dict[str, list[dict]] = {}
+    rows = await _query(tx, sql, params)
+    grouped: dict = {}
     for r in rows:
-        out.setdefault(r["unit_id"], []).append(
+        grouped.setdefault(r["unit_id"], []).append(
             {
                 "effective_from": r["effective_from"],
                 "effective_to": r["effective_to"],
@@ -112,18 +164,20 @@ async def unit_periods(tx=None) -> dict[str, list[dict]]:
                 "outage_exempt": bool(r["outage_exempt"]),
             }
         )
-    units = await (
-        tx.query("SELECT physical_unit_id AS unit_id FROM physical_unit")
-        if tx
-        else db_manager.aquery("SELECT physical_unit_id AS unit_id FROM physical_unit")
+    out: dict[int, list[dict]] = {}
+    for unit_id, periods in grouped.items():
+        out[unit_id] = resolve_physical_periods(periods)
+    units = await _query(
+        tx,
+        f"SELECT pu.physical_unit_id AS unit_id FROM physical_unit pu {unit_where}",
+        unit_params,
     )
     for u in units:
         out.setdefault(u["unit_id"], [])
     return out
 
 
-async def exempt_units(tx) -> frozenset[str]:
-    periods = await unit_periods(tx)
+def exempt_from_periods(periods: dict) -> frozenset:
     return frozenset(
         unit_id
         for unit_id, rows in periods.items()
@@ -131,22 +185,62 @@ async def exempt_units(tx) -> frozenset[str]:
     )
 
 
-async def pending_units(tx) -> frozenset[str]:
+async def exempt_units(tx, unit_ids: Optional[Iterable] = None) -> frozenset:
+    return exempt_from_periods(await unit_periods(tx, unit_ids))
+
+
+async def pending_units(tx, unit_ids: Optional[Iterable] = None) -> frozenset:
+    ids = None if unit_ids is None else [uid for uid in (_as_unit_id(x) for x in unit_ids) if uid is not None]
+    where, params = _ids_clause("pu.physical_unit_id", ids)
+    extra = "AND u.review_pending" if where else "WHERE u.review_pending"
+    if where == "WHERE FALSE":
+        return frozenset()
     rows = await tx.query(
-        """
+        f"""
         SELECT pu.physical_unit_id AS unit_id
         FROM physical_unit pu
         JOIN unit u ON u.unit_id = pu.unit_id
-        WHERE u.review_pending
-        """
+        {where} {extra}
+        """,
+        params,
     )
     return frozenset(r["unit_id"] for r in rows)
 
 
-async def _issues(tx, blocks: list[dict], year: int, adjustments: Optional[list[dict]] = None) -> list[dict]:
-    issues = core.validate_blocks(
-        blocks, year, await unit_periods(tx), await exempt_units(tx), await pending_units(tx)
+async def out_of_scope_units(tx, unit_ids: Optional[Iterable] = None) -> frozenset:
+    ids = None if unit_ids is None else [uid for uid in (_as_unit_id(x) for x in unit_ids) if uid is not None]
+    where, params = _ids_clause("pu.physical_unit_id", ids)
+    extra = "AND (p.management_kind <> 'plant' OR p.ownership <> 'own')" if where else "WHERE p.management_kind <> 'plant' OR p.ownership <> 'own'"
+    if where == "WHERE FALSE":
+        return frozenset()
+    rows = await tx.query(
+        f"""
+        SELECT pu.physical_unit_id AS unit_id
+        FROM physical_unit pu
+        JOIN unit u ON u.unit_id = pu.unit_id
+        JOIN management p ON p.management_id = u.management_id
+        {where} {extra}
+        """,
+        params,
     )
+    return frozenset(r["unit_id"] for r in rows)
+
+
+async def _validation_context(tx, *block_groups: Optional[Iterable[dict]]) -> tuple[dict, frozenset, frozenset, frozenset]:
+    ids = _block_unit_ids(*block_groups)
+    periods = await unit_periods(tx, ids)
+    return periods, exempt_from_periods(periods), await pending_units(tx, ids), await out_of_scope_units(tx, ids)
+
+
+async def _issues(
+    tx,
+    blocks: list[dict],
+    year: int,
+    adjustments: Optional[list[dict]] = None,
+    context: Optional[tuple[dict, frozenset, frozenset, frozenset]] = None,
+) -> list[dict]:
+    periods, exempt, pending, out_of_scope = context or await _validation_context(tx, blocks)
+    issues = core.validate_blocks(blocks, year, periods, exempt, pending, out_of_scope)
     issues.extend(core.validate_adjustments(adjustments or [], year))
     return issues
 
@@ -238,50 +332,283 @@ async def acreate_repo(year: int, actor: str) -> dict:
         return repo
 
 
-async def aunits_for_year(year: int) -> list[dict]:
+def _outage_period(period: dict) -> dict:
+    return {
+        "effective_from": period.get("effective_from"),
+        "effective_to": period.get("effective_to"),
+        "status": period.get("status"),
+        "capacity_mw": period.get("capacity_mw"),
+        "primary_fuel_name": period.get("primary_fuel_name"),
+        "light_color": period.get("light_color"),
+        "light_opacity": period.get("light_opacity"),
+        "hatched": bool(period.get("hatched")),
+        "outage_exempt": bool(period.get("outage_exempt")),
+    }
+
+
+async def aunits_for_year(year: int, unit_ids: Optional[Iterable] = None) -> list[dict]:
     from datetime import date
 
-    from repository.power_units import alist_physical_units, apply_fuel_snapshot
+    from repository.periods import resolve_physical_periods
+    from repository.power_units import _PHYSICAL_PERIOD_SQL, _PHYSICAL_SQL, _period_out, apply_fuel_snapshot
 
-    physical = await alist_physical_units()
+    ids = None if unit_ids is None else [uid for uid in (_as_unit_id(x) for x in unit_ids) if uid is not None]
+    if ids is not None and not ids:
+        return []
+    unit_where, params = _ids_clause("pu.physical_unit_id", ids)
+    period_where, period_params = _ids_clause("pup.physical_unit_id", ids)
+    physical, periods = await asyncio.gather(
+        db_manager.aquery(
+            f"{_PHYSICAL_SQL} {unit_where} ORDER BY p.sort_order, u.unit_code, pu.sort_order, pu.physical_code",
+            params,
+        ),
+        db_manager.aquery(
+            f"{_PHYSICAL_PERIOD_SQL} {period_where} ORDER BY pup.effective_from NULLS FIRST",
+            period_params,
+        ),
+    )
+    if not physical:
+        return []
+    by: dict = {}
+    for r in periods:
+        by.setdefault(r["physical_unit_id"], []).append(_period_out(r))
     year_start = date(year, 1, 1)
     year_end = date(year + 1, 1, 1)
     units = []
     for pu in physical:
-        u = {
-            **pu,
-            "unit_id": pu["physical_unit_id"],
-            "unit_code": pu["physical_code"],
-            "unit_name": pu["physical_name"],
-            "virtual_unit_id": pu["unit_id"],
-            "virtual_unit_code": pu["unit_code"],
-            "virtual_unit_name": pu["unit_name"],
-        }
+        resolved = resolve_physical_periods(by.get(pu["physical_unit_id"], []))
         hit = []
-        for p in u["periods"]:
+        for p in resolved:
             start = p["effective_from"]
             end = p.get("effective_to")
-            start_d = start if hasattr(start, "year") else date.fromisoformat(str(start)[:10])
+            start_d = date.min if not start else (start if hasattr(start, "year") else date.fromisoformat(str(start)[:10]))
             end_d = date.fromisoformat(str(end)[:10]) if end else date(9999, 12, 31)
             if start_d < year_end and year_start < end_d:
                 hit.append(p)
-        u["in_year"] = overlaps_year(u["periods"], year)
         covering = next(
             (
                 p
                 for p in hit
-                if date.fromisoformat(str(p["effective_from"])[:10]) <= year_start
+                if (not p.get("effective_from") or date.fromisoformat(str(p["effective_from"])[:10]) <= year_start)
                 and (not p.get("effective_to") or year_start < date.fromisoformat(str(p["effective_to"])[:10]))
             ),
             hit[0] if hit else None,
         )
-        if covering:
-            apply_fuel_snapshot(u, covering)
+        u = {
+            "unit_id": pu["physical_unit_id"],
+            "physical_unit_id": pu["physical_unit_id"],
+            "unit_code": pu["physical_code"],
+            "unit_name": pu["physical_name"],
+            "sort_order": pu["sort_order"],
+            "virtual_unit_id": pu["unit_id"],
+            "virtual_unit_code": pu["unit_code"],
+            "virtual_unit_name": pu["unit_name"],
+            "review_pending": bool(pu.get("review_pending")),
+            "management_id": pu["management_id"],
+            "management_code": pu["management_code"],
+            "management_name": pu["management_name"],
+            "management_sort": pu["management_sort"],
+            "management_kind": pu.get("management_kind"),
+            "management_ownership": pu.get("management_ownership"),
+            "periods": [_outage_period(p) for p in resolved],
+            "in_year": overlaps_year(resolved, year),
+        }
+        apply_fuel_snapshot(u, covering)
         exempt = bool(hit) and all(p.get("outage_exempt") for p in hit)
         u["outage_exempt"] = exempt
-        u["schedulable"] = u["in_year"] and not exempt and not u.get("review_pending")
+        own_plant = pu.get("management_kind") == "plant" and pu.get("management_ownership") == "own"
+        u["schedulable"] = own_plant and u["in_year"] and not exempt and not u.get("review_pending")
+        cap_src = covering if covering and covering.get("capacity_mw") is not None else None
+        u["capacity_mw"] = float(cap_src["capacity_mw"]) if cap_src else None
         units.append(u)
     return units
+
+
+async def _referenced_unit_ids(year: int, user: Optional[dict] = None) -> set[int]:
+    ids: set[int] = set()
+    commit_task = db_manager.aquery(
+        """
+        SELECT DISTINCT CAST(blk->>'unit_id' AS bigint) AS unit_id
+        FROM outage_repo r
+        JOIN outage_commit c ON c.repo_id = r.repo_id
+        CROSS JOIN LATERAL jsonb_array_elements(COALESCE(c.snapshot->'blocks', '[]'::jsonb)) blk
+        WHERE r.plan_year = :y AND blk->>'unit_id' ~ '^[0-9]+$'
+        """,
+        {"y": year},
+    )
+    if user and user.get("user_id"):
+        commit_rows, ws_rows = await asyncio.gather(
+            commit_task,
+            db_manager.aquery(
+                """
+                SELECT DISTINCT CAST(blk->>'unit_id' AS bigint) AS unit_id
+                FROM outage_repo r
+                JOIN outage_workspace w ON w.repo_id = r.repo_id
+                CROSS JOIN LATERAL jsonb_array_elements(COALESCE(w.blocks, '[]'::jsonb)) blk
+                WHERE r.plan_year = :y AND w.user_id = :u AND blk->>'unit_id' ~ '^[0-9]+$'
+                """,
+                {"y": year, "u": user["user_id"]},
+            ),
+        )
+        ids.update(r["unit_id"] for r in ws_rows if r.get("unit_id"))
+    else:
+        commit_rows = await commit_task
+    ids.update(r["unit_id"] for r in commit_rows if r.get("unit_id"))
+    return ids
+
+
+async def _screen_stamp(year: int, user: Optional[dict] = None) -> tuple:
+    uid = user.get("user_id") if user else None
+    key = (year, uid)
+    now = time.monotonic()
+    cached = _STAMP_CACHE.get(key)
+    if cached and now - cached[0] < _STAMP_TTL:
+        return cached[1]
+    rows = await db_manager.aquery(
+        """
+        SELECT
+          (SELECT COALESCE(MAX(period_id), 0) FROM physical_unit_period) AS pup_max,
+          (SELECT COUNT(*) FROM physical_unit_period) AS pup_n,
+          (SELECT COALESCE(MAX(updated_at), TIMESTAMPTZ 'epoch') FROM management) AS pp_max,
+          (SELECT COUNT(*) FROM management) AS pp_n,
+          (SELECT COALESCE(MAX(updated_at), TIMESTAMPTZ 'epoch') FROM fuel) AS fuel_ts,
+          (SELECT COALESCE(MAX(updated_at), TIMESTAMPTZ 'epoch') FROM unit) AS unit_ts,
+          (SELECT COALESCE(MAX(updated_at), TIMESTAMPTZ 'epoch') FROM physical_unit) AS pu_ts,
+          (SELECT COALESCE(MAX(c.commit_id), 0)
+             FROM outage_commit c JOIN outage_repo r ON r.repo_id = c.repo_id
+            WHERE r.plan_year = :y) AS commit_max,
+          (SELECT COUNT(*)
+             FROM outage_commit c JOIN outage_repo r ON r.repo_id = c.repo_id
+            WHERE r.plan_year = :y) AS commit_n,
+          (SELECT COALESCE(MAX(w.updated_at), TIMESTAMPTZ 'epoch')
+             FROM outage_workspace w JOIN outage_repo r ON r.repo_id = w.repo_id
+            WHERE r.plan_year = :y AND (CAST(:u AS bigint) IS NULL OR w.user_id = CAST(:u AS bigint))) AS ws_ts
+        """,
+        {"y": year, "u": uid},
+    )
+    row = rows[0]
+
+    def _txt(value):
+        return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+    stamp = (
+        year,
+        uid,
+        int(row["pup_max"]),
+        int(row["pup_n"]),
+        _txt(row["pp_max"]),
+        int(row["pp_n"]),
+        _txt(row["fuel_ts"]),
+        _txt(row["unit_ts"]),
+        _txt(row["pu_ts"]),
+        int(row["commit_max"]),
+        int(row["commit_n"]),
+        _txt(row["ws_ts"]),
+    )
+    _STAMP_CACHE[key] = (now, stamp)
+    return stamp
+
+
+async def ascreen_units(year: int, user: Optional[dict] = None) -> list[dict]:
+    key = (year, user.get("user_id") if user else None)
+    stamp = await _screen_stamp(year, user)
+    cached = _SCREEN_CACHE.get(key)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    extra, candidates = await asyncio.gather(
+        _referenced_unit_ids(year, user),
+        db_manager.aquery(
+            """
+            SELECT pu.physical_unit_id AS unit_id
+            FROM physical_unit pu
+            JOIN unit u ON u.unit_id = pu.unit_id
+            JOIN management p ON p.management_id = u.management_id
+            WHERE COALESCE(u.review_pending, false) = false
+              AND p.management_kind = 'plant'
+              AND p.ownership = 'own'
+              AND EXISTS (
+                  SELECT 1
+                  FROM physical_unit_period pup
+                  LEFT JOIN fuel f ON f.fuel_id = pup.primary_fuel_id
+                  WHERE pup.physical_unit_id = pu.physical_unit_id
+                    AND pup.primary_fuel_id IS NOT NULL
+                    AND COALESCE(f.outage_exempt, false) = false
+              )
+            """
+        ),
+    )
+    ids = {r["unit_id"] for r in candidates} | extra
+    units = await aunits_for_year(year, unit_ids=ids)
+    out = [u for u in units if u["schedulable"] or u["unit_id"] in extra]
+    _SCREEN_CACHE[key] = (stamp, out)
+    return out
+
+
+async def awarm_screen() -> None:
+    repos = await alist_repos()
+    if repos:
+        await ascreen_units(int(repos[0]["plan_year"]), None)
+
+
+async def amatch_units_for_year(year: int, text: str) -> list[dict]:
+    needle = (text or "").strip().lower()
+    if not needle:
+        return []
+    rows = await db_manager.aquery(
+        """
+        SELECT pu.physical_unit_id AS unit_id, pu.physical_code, pu.physical_name,
+               u.unit_code, u.unit_name
+        FROM physical_unit pu
+        JOIN unit u ON u.unit_id = pu.unit_id
+        JOIN management p ON p.management_id = u.management_id
+        WHERE p.management_kind = 'plant' AND p.ownership = 'own'
+        """
+    )
+    fields = ("physical_code", "physical_name", "unit_code", "unit_name")
+    exact = [r for r in rows if any((r.get(f) or "").lower() == needle for f in fields)]
+    hits = exact or [r for r in rows if any(needle in (r.get(f) or "").lower() for f in fields)]
+    if not hits:
+        return []
+    return await aunits_for_year(year, unit_ids=[r["unit_id"] for r in hits])
+
+
+async def areserve_periods(pending: Iterable = ()) -> dict:
+    pending_ids = {uid for uid in (_as_unit_id(x) for x in pending) if uid is not None}
+    rows = await db_manager.aquery(
+        """
+        SELECT pu.physical_unit_id AS unit_id
+        FROM physical_unit pu
+        JOIN unit u ON u.unit_id = pu.unit_id
+        JOIN management p ON p.management_id = u.management_id
+        WHERE COALESCE(u.review_pending, false) = false
+          AND p.management_kind = 'plant'
+          AND p.ownership = 'own'
+          AND EXISTS (
+              SELECT 1
+              FROM physical_unit_period pup
+              LEFT JOIN fuel f ON f.fuel_id = pup.primary_fuel_id
+              WHERE pup.physical_unit_id = pu.physical_unit_id
+                AND pup.primary_fuel_id IS NOT NULL
+                AND COALESCE(f.outage_exempt, false) = false
+          )
+        """
+    )
+    ids = [r["unit_id"] for r in rows if r["unit_id"] not in pending_ids]
+    return reserve_unit_periods(await unit_periods(unit_ids=ids), pending_ids)
+
+
+def reserve_unit_periods(periods: dict, pending: Iterable = ()) -> dict:
+    pending_ids = {_as_unit_id(x) for x in pending}
+    pending_ids.discard(None)
+    out = {}
+    for unit_id, rows in periods.items():
+        uid = _as_unit_id(unit_id)
+        if uid is None or uid in pending_ids:
+            continue
+        if not rows or all(row.get("outage_exempt") for row in rows):
+            continue
+        out[unit_id] = rows
+    return out
 
 
 # ---------- 工作區 ----------
@@ -755,16 +1082,28 @@ async def areset(year: int, branch: str, commit_id: str, actor: str) -> dict:
 # ---------- 歷史與差異 ----------
 
 
-async def alog(year: int) -> dict:
+async def alog(year: int, page: int = 1, page_size: int = 50) -> dict:
+    page = max(int(page), 1)
+    page_size = min(max(int(page_size), 1), 100)
     async with db_manager.atransaction() as tx:
         repo = await _repo(tx, year)
+        total_rows = await tx.query(
+            "SELECT count(*) AS n FROM outage_commit WHERE repo_id = :r",
+            {"r": repo["repo_id"]},
+        )
+        total = int(total_rows[0]["n"])
+        graph_rows = await tx.query(
+            "SELECT commit_id, parents::text[] AS parents FROM outage_commit WHERE repo_id = :r",
+            {"r": repo["repo_id"]},
+        )
         rows = await tx.query(
             """
             SELECT commit_id, parents::text[] AS parents, message, author, created_at,
                    jsonb_array_length(snapshot->'blocks') AS block_count
             FROM outage_commit WHERE repo_id = :r ORDER BY created_at DESC
+            LIMIT :limit OFFSET :offset
             """,
-            {"r": repo["repo_id"]},
+            {"r": repo["repo_id"], "limit": page_size, "offset": (page - 1) * page_size},
         )
         refs = await tx.query(
             "SELECT ref_type, name, commit_id FROM outage_ref WHERE repo_id = :r",
@@ -777,7 +1116,7 @@ async def alog(year: int) -> dict:
             """,
             {"r": repo["repo_id"]},
         )
-    graph = {r["commit_id"]: [int(x) for x in (r["parents"] or [])] for r in rows}
+    graph = {r["commit_id"]: [int(x) for x in (r["parents"] or [])] for r in graph_rows}
     reachable: set[int] = set()
     for ref in refs:
         reachable |= core.ancestors(graph, ref["commit_id"])
@@ -799,6 +1138,9 @@ async def alog(year: int) -> dict:
         "branches": [{"name": r["name"], "commit_id": r["commit_id"]} for r in refs if r["ref_type"] == "branch"],
         "tags": [{"name": r["name"], "commit_id": r["commit_id"]} for r in refs if r["ref_type"] == "tag"],
         "reflog": [{**r, "created_at": r["created_at"].isoformat()} for r in reflog],
+        "page": page,
+        "page_size": page_size,
+        "total": total,
     }
 
 
@@ -823,8 +1165,9 @@ async def adiff(year: int, a: str, b: str) -> dict:
         repo = await _repo(tx, year)
         ca = await _commit(tx, repo["repo_id"], a)
         cb = await _commit(tx, repo["repo_id"], b)
+        context = await _validation_context(tx, ca["blocks"], cb["blocks"])
         for c in (ca, cb):
-            c["issues"] = await _issues(tx, c["blocks"], repo["plan_year"], c["adjustments"])
+            c["issues"] = await _issues(tx, c["blocks"], repo["plan_year"], c["adjustments"], context)
     return {
         "a": ca,
         "b": cb,

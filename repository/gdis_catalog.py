@@ -53,7 +53,7 @@ PATHS: dict[tuple[int, int, int, int], tuple[Optional[str], Optional[str], Optio
     (1, 2008, 10006, 0): ("storage", "own", "bess", False),
     (1, 2010, 3023, 0): ("storage", "ipp", "bess", True),
     (1, 2010, 10008, 0): ("storage", "own", "bess", True),
-    (1, 10003, 10010, 0): ("waste", "ipp", "biomass", False),
+    (1, 10003, 10010, 0): ("waste", "ipp", "waste", False),
     (2, 2011, 3024, 4012): ("wind", "own", "wind", False),
     (2, 2011, 3024, 4013): ("wind", "own", "wind", False),
     (2, 2011, 3025, 4014): ("wind", "ipp", "wind", False),
@@ -331,11 +331,11 @@ def clean_factory_name(name: str) -> str:
 def resolve_plant(factory_id: int, factory_name: str) -> dict:
     raw = clean_factory_name(factory_name)
     stripped = _SUFFIX.sub("", raw)
-    for code, plant_name, patterns in PLANT_GROUPS:
+    for code, management_name, patterns in PLANT_GROUPS:
         if any(re.search(p, raw) or re.search(p, stripped) for p in patterns):
             return {
-                "plant_code": code,
-                "plant_name": plant_name,
+                "management_code": code,
+                "management_name": management_name,
                 "grouped": True,
                 "factory_id": factory_id,
                 "factory_name": factory_name,
@@ -346,8 +346,8 @@ def resolve_plant(factory_id: int, factory_name: str) -> dict:
     label = base or stripped or f"案場{factory_id}"
     code = f"F{factory_id}"
     return {
-        "plant_code": code,
-        "plant_name": label[:64],
+        "management_code": code,
+        "management_name": label[:64],
         "grouped": False,
         "factory_id": factory_id,
         "factory_name": factory_name,
@@ -362,43 +362,43 @@ def merge_storage_plant(plant: dict, factory_name: str) -> dict:
     site = m.group(1)
     return {
         **plant,
-        "plant_name": site[:64],
+        "management_name": site[:64],
         "grouped": True,
         "storage_site": site,
     }
 
 
 def grouped_plant(code: str) -> Optional[dict]:
-    for plant_code, plant_name, _patterns in PLANT_GROUPS:
-        if plant_code == code:
-            return {"plant_code": plant_code, "plant_name": plant_name, "grouped": True}
-    for plant_code, plant_name, _patterns in SITE_CANON:
-        if plant_code == code:
-            return {"plant_code": plant_code, "plant_name": plant_name, "grouped": False}
+    for management_code, management_name, _patterns in PLANT_GROUPS:
+        if management_code == code:
+            return {"management_code": management_code, "management_name": management_name, "grouped": True}
+    for management_code, management_name, _patterns in SITE_CANON:
+        if management_code == code:
+            return {"management_code": management_code, "management_name": management_name, "grouped": False}
     return None
 
 
 def canonical_site(*hints: str) -> Optional[dict]:
     texts = [clean_factory_name(h) for h in hints if h]
-    for code, plant_name, patterns in SITE_CANON:
+    for code, management_name, patterns in SITE_CANON:
         if any(re.search(p, text) for text in texts for p in patterns):
-            return {"plant_code": code, "plant_name": plant_name, "grouped": False}
+            return {"management_code": code, "management_name": management_name, "grouped": False}
     return None
 
 
 def resolve_unit_plant(plant: dict, unit_name: str, factory_name: str) -> dict:
     name = clean_factory_name(unit_name)
-    for pattern, code, plant_name in UNIT_PLANT_RULES:
+    for pattern, code, management_name in UNIT_PLANT_RULES:
         if re.search(pattern, name):
             return {
                 **plant,
-                "plant_code": code,
-                "plant_name": plant_name,
+                "management_code": code,
+                "management_name": management_name,
                 "grouped": code in {p[0] for p in PLANT_GROUPS},
             }
     if plant.get("grouped") or plant.get("storage_site"):
         return plant
-    found = canonical_site(factory_name, plant.get("plant_name") or "", unit_name)
+    found = canonical_site(factory_name, plant.get("management_name") or "", unit_name)
     if not found:
         return plant
     return {**plant, **found}
@@ -410,9 +410,9 @@ def grouped_codes() -> frozenset[str]:
 
 def resolve_hydro_manager(*hints: str) -> Optional[dict]:
     texts = [clean_factory_name(h) for h in hints if h]
-    for code, plant_name, patterns in HYDRO_MANAGERS:
+    for code, management_name, patterns in HYDRO_MANAGERS:
         if any(re.search(p, text) for text in texts for p in patterns):
-            return {"plant_code": code, "plant_name": plant_name, "grouped": True}
+            return {"management_code": code, "management_name": management_name, "grouped": True}
     return None
 
 
@@ -420,19 +420,19 @@ def resolve_manager(plant: dict, fuel_code: Optional[str], unit_name: str, facto
     if fuel_code in DRE_FUELS:
         return {
             **plant,
-            "plant_code": "DRE",
-            "plant_name": "再生能源處",
+            "management_code": "DRE",
+            "management_name": "再生能源處",
             "grouped": True,
         }
     if fuel_code in BESS_FUELS:
         return {
             **plant,
-            "plant_code": "DPS",
-            "plant_name": "供電處",
+            "management_code": "DPS",
+            "management_name": "供電處",
             "grouped": True,
         }
     if fuel_code in HYDRO_FUELS:
-        found = resolve_hydro_manager(unit_name, factory_name, plant.get("plant_name") or "")
+        found = resolve_hydro_manager(unit_name, factory_name, plant.get("management_name") or "")
         if found:
             return {**plant, **found}
     return plant

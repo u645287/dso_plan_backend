@@ -70,8 +70,8 @@ class Settings(BaseSettings):
     CRON_JOBS_RELOAD_SEC: int = 30
 
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
-    OLLAMA_MODEL: str = "qwen3:8b"
-    OLLAMA_NUM_CTX: int = 8192
+    OLLAMA_MODEL: str = "gemma4:12b"
+    OLLAMA_NUM_CTX: int = 16384
     OLLAMA_KEEP_ALIVE: str = "30m"
     OLLAMA_THINK: bool = False
     OLLAMA_EMBED_MODEL: str = "nomic-embed-text"

@@ -10,23 +10,23 @@ client = TestClient(app)
 
 @pytest.fixture
 def admin():
-    db_manager.execute("DELETE FROM plant WHERE plant_code LIKE 'TST_REGION%'")
+    db_manager.execute("DELETE FROM management WHERE management_code LIKE 'TST_REGION%'")
     yield auth_header(login_ready(client, "admin"))
-    db_manager.execute("DELETE FROM plant WHERE plant_code LIKE 'TST_REGION%'")
+    db_manager.execute("DELETE FROM management WHERE management_code LIKE 'TST_REGION%'")
 
 
 def test_plant_site_and_grid_county(admin):
     data = client.get("/api/v1/power/region-scenarios", headers=admin).json()["data"]
     assert len(data["counties"]) >= 22
-    base = {"plant_code": "TST_REGION", "plant_name": "TST_REGION", "periods": []}
+    base = {"management_code": "TST_REGION", "management_name": "TST_REGION"}
 
-    created = client.post("/api/v1/power/plants", headers=admin, json={**base, "county": "宜蘭縣"})
+    created = client.post("/api/v1/power/management", headers=admin, json={**base, "county": "宜蘭縣"})
     assert created.status_code == 200, created.text
     plant = created.json()["data"]
     assert plant["county"] == "宜蘭縣"
     assert plant["grid_county"] == "宜蘭縣"
     assert "region" not in plant
-    url = f"/api/v1/power/plants/{plant['plant_id']}"
+    url = f"/api/v1/power/management/{plant['management_id']}"
 
     different = {**base, "county": "宜蘭縣", "grid_county": "花蓮縣"}
     for reason in (None, "", "   "):
@@ -39,7 +39,7 @@ def test_plant_site_and_grid_county(admin):
     assert res.json()["data"]["grid_county"] == "花蓮縣"
     assert res.json()["data"]["grid_county_reason"] == "引接需要"
 
-    res = client.patch(url, headers=admin, json={**base, "plant_name": "TST_REGION_2"})
+    res = client.patch(url, headers=admin, json={**base, "management_name": "TST_REGION_2"})
     assert res.status_code == 200, res.text
     assert res.json()["data"]["grid_county"] == "花蓮縣"
     assert res.json()["data"]["grid_county_reason"] == "引接需要"
@@ -57,26 +57,26 @@ def test_plant_site_and_grid_county(admin):
     assert res.json()["data"]["county"] is None
 
 
-def test_update_plant_code(admin):
+def test_update_management_code(admin):
     first = client.post(
-        "/api/v1/power/plants", headers=admin,
-        json={"plant_code": "TST_REGION", "plant_name": "TST_REGION", "periods": []},
+        "/api/v1/power/management", headers=admin,
+        json={"management_code": "TST_REGION", "management_name": "TST_REGION", },
     ).json()["data"]
     second = client.post(
-        "/api/v1/power/plants", headers=admin,
-        json={"plant_code": "TST_REGION_2", "plant_name": "TST_REGION_2", "periods": []},
+        "/api/v1/power/management", headers=admin,
+        json={"management_code": "TST_REGION_2", "management_name": "TST_REGION_2", },
     )
     assert second.status_code == 200, second.text
-    url = f"/api/v1/power/plants/{first['plant_id']}"
+    url = f"/api/v1/power/management/{first['management_id']}"
 
-    duplicate = client.patch(url, headers=admin, json={"plant_code": "TST_REGION_2", "plant_name": "TST_REGION", "periods": []})
+    duplicate = client.patch(url, headers=admin, json={"management_code": "TST_REGION_2", "management_name": "TST_REGION", })
     assert duplicate.status_code == 400, duplicate.text
     assert duplicate.json()["error_code"] == "PLANT_EXISTS"
 
-    res = client.patch(url, headers=admin, json={"plant_code": "TST_REGION_NEW", "plant_name": "TST_REGION", "periods": []})
+    res = client.patch(url, headers=admin, json={"management_code": "TST_REGION_NEW", "management_name": "TST_REGION", })
     assert res.status_code == 200, res.text
-    assert res.json()["data"]["plant_code"] == "TST_REGION_NEW"
-    assert res.json()["data"]["plant_id"] == first["plant_id"]
+    assert res.json()["data"]["management_code"] == "TST_REGION_NEW"
+    assert res.json()["data"]["management_id"] == first["management_id"]
 
 
 def test_manage_region_scenarios(admin):
@@ -135,8 +135,8 @@ def test_manage_region_scenarios(admin):
         assert res.status_code == 200, res.text
 
         res = client.post(
-            "/api/v1/power/plants", headers=admin,
-            json={"plant_code": "TST_REGION", "plant_name": "TST_REGION", "periods": [],
+            "/api/v1/power/management", headers=admin,
+            json={"management_code": "TST_REGION", "management_name": "TST_REGION", ,
                   "county": "宜蘭縣", "grid_county": "TST_COUNTY", "grid_county_reason": "引接需要"},
         )
         assert res.status_code == 200, res.text
@@ -147,7 +147,7 @@ def test_manage_region_scenarios(admin):
         assert res.status_code == 200, res.text
         assert client.delete(f"/api/v1/power/region-scenarios/{b}", headers=admin).status_code == 200
     finally:
-        db_manager.execute("DELETE FROM plant WHERE plant_code LIKE 'TST_REGION%'")
+        db_manager.execute("DELETE FROM management WHERE management_code LIKE 'TST_REGION%'")
         db_manager.execute("DELETE FROM county WHERE county_name = 'TST_COUNTY'")
         for table in ("scenario_county", "region", "region_scenario"):
             db_manager.execute(

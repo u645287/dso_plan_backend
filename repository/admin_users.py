@@ -1,6 +1,8 @@
+import asyncio
 from typing import Optional
 
 from database.manager import db_manager
+from repository.auth import invalidate_me
 from security import hash_password
 
 _USER_SQL = """
@@ -89,7 +91,7 @@ async def acreate_user(account: str, user_name: str, password: str, role_code: s
         {
             "account": account,
             "user_name": user_name,
-            "pwd": hash_password(password),
+            "pwd": await asyncio.to_thread(hash_password, password),
             "role_code": role_code,
         },
     )
@@ -155,8 +157,9 @@ async def aupdate_user(
             SET password_hash = :pwd, must_change_password = true, updated_at = now()
             WHERE user_id = :user_id
             """,
-            {"pwd": hash_password(password), "user_id": user_id},
+            {"pwd": await asyncio.to_thread(hash_password, password), "user_id": user_id},
         )
+    invalidate_me(current["account"])
 
 
 async def adelete_user(user_id: str) -> None:
@@ -168,3 +171,4 @@ async def adelete_user(user_id: str) -> None:
         'DELETE FROM "user" WHERE user_id = :user_id',
         {"user_id": user_id},
     )
+    invalidate_me(current["account"])
